@@ -17,8 +17,8 @@
                         <TextBlock x:Name="GrabMark" Text="⠿" Foreground="{DynamicResource MutedBrush}" FontSize="19" Margin="0,0,9,0" VerticalAlignment="Center" />
                         <ContentControl x:Name="ProviderIcon" Visibility="Collapsed" IsHitTestVisible="False" Focusable="False" Margin="0,0,7,0" VerticalAlignment="Center" />
                         <TextBlock x:Name="Heading" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
-                        <Border x:Name="MainTag" Background="{DynamicResource BubbleBrush}" CornerRadius="5" Margin="8,0,0,0" Padding="6,2" VerticalAlignment="Center">
-                            <TextBlock Text="主 Agent" FontSize="10" Foreground="{DynamicResource TextBrush}" />
+                        <Border x:Name="MainTag" Visibility="Collapsed" Background="{DynamicResource BubbleBrush}" CornerRadius="5" Margin="8,0,0,0" Padding="6,2" VerticalAlignment="Center">
+                            <TextBlock x:Name="RoleTag" Text="主 Agent" FontSize="11" Foreground="{DynamicResource TextBrush}" />
                         </Border>
                     </StackPanel>
                 </Border>
@@ -36,7 +36,15 @@
             </Grid>
         </Border>
 
-        <Grid Grid.Row="1">
+        <DockPanel Grid.Row="1">
+        <WrapPanel x:Name="LiveMembers" DockPanel.Dock="Top" Visibility="Collapsed" Margin="10,6,10,0"/>
+        <Grid>
+            <StackPanel x:Name="StartDiscussion" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="8">
+                <TextBlock Text="邀请谁一起讨论？" FontSize="21" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center"/>
+                <TextBlock Text="输入 @ 点名，或直接选择下方成员" FontSize="13" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,7,0,17"/>
+                <UniformGrid x:Name="Starters" Columns="2" Width="336"/>
+                <TextBlock Text="@Codex 你是项目负责人，先说说你的方案" Margin="0,13,0,0" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" FontSize="12"/>
+            </StackPanel>
             <ScrollViewer x:Name="MessageScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
                 <StackPanel x:Name="Messages" Margin="15,13,15,4" />
             </ScrollViewer>
@@ -48,6 +56,7 @@
                        HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
         </Grid>
 
+        </DockPanel>
         <Border x:Name="InputArea" Grid.Row="2" CornerRadius="9" Margin="11,5,11,11" Background="{DynamicResource InputBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="1" Padding="3">
             <Grid>
@@ -61,6 +70,13 @@
                         VerticalAlignment="Bottom" MinWidth="53" Margin="4,1,1,1" ToolTip="发送 (Enter) · 换行 (Shift+Enter)" />
                 <Button x:Name="StopButton" Grid.Column="2" Style="{DynamicResource AccentButton}" Content="停止" Visibility="Collapsed" AutomationProperties.Name="停止请求"
                         VerticalAlignment="Bottom" MinWidth="43" Margin="2,1,1,1" ToolTip="停止本轮并取消排队消息" />
+                <StackPanel x:Name="DiscussionActions" Grid.Row="1" Grid.ColumnSpan="3" Orientation="Horizontal" Visibility="Collapsed">
+                    <Button x:Name="Mention" Content="@  点名" Padding="7,2" MinHeight="25" Style="{DynamicResource QuietButton}" ToolTip="连续点名，Tab 补全。@全部 仅发给已打开的成员。"/>
+                    <Button x:Name="Lead" Padding="7,2" MinHeight="25" Style="{DynamicResource QuietButton}" ToolTip="普通消息发给项目负责人"/>
+                    <Button x:Name="Quote" Content="引用上文" Padding="7,2" MinHeight="25" Style="{DynamicResource QuietButton}" ToolTip="把主对话上一条消息作为可编辑引用放入输入框"/>
+                </StackPanel>
+                <WrapPanel x:Name="Suggestions" Grid.ColumnSpan="3" VerticalAlignment="Top" Panel.ZIndex="3"
+                           Background="{DynamicResource PanelBrush}" Margin="0,-57,0,0" MaxHeight="56" />
                 <Button x:Name="AgentSettingsButton" Grid.Row="1" Grid.ColumnSpan="3" Style="{DynamicResource QuietButton}"
                         Visibility="Collapsed" HorizontalAlignment="Left" MinHeight="21" FontSize="11" Padding="6,1"
                         Margin="1,2,1,0" Foreground="{DynamicResource MutedBrush}" AutomationProperties.Name="Agent 模型与模式"

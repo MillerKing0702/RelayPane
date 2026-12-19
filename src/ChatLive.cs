@@ -38,18 +38,18 @@ namespace CollaborationChatPreview
 
         private void RecoverBridge()
         {
-            if (workspace == null || MainPane.Agent == AgentKind.None || shuttingDown) return;
+            if (workspace == null || BridgeLead == AgentKind.None || shuttingDown) return;
             var settings = BridgeSettings();
             if (workspace.StopOnReconnect) { bridge.Send(new { type = "stopWorkspace", workspace = settings }); return; }
             bridge.Send(new { type = "recover", workspace = settings });
             foreach (ChatPane pane in visiblePanes.Where(p => p.Outbox != null))
                 foreach (var entry in pane.Outbox.ToArray())
-                    bridge.Send(new { type = "send", workspace = settings, agent = pane.Agent.ToString(), id = entry.Id, text = entry.Text, target = entry.Target });
+                    bridge.Send(new { type = "send", workspace = settings, agent = pane.Agent.ToString(), id = entry.Id, text = entry.Text, target = entry.Target, group = entry.Group, recipients=entry.Recipients });
         }
 
         private void MonitorBridge()
         {
-            if (shuttingDown || workspace == null || MainPane.Agent == AgentKind.None) return;
+            if (shuttingDown || workspace == null || BridgeLead == AgentKind.None) return;
             try
             {
                 if (bridge.IsRunning)
@@ -70,7 +70,7 @@ namespace CollaborationChatPreview
 
         private void RestorePending()
         {
-            if (MainPane.Agent == AgentKind.None) return;
+            if (BridgeLead == AgentKind.None) return;
             string ledger = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "CollaborationChatPreview", "bridge-1.01", "tasks", workspace.Id);
             if (!workspace.StopOnReconnect && !Directory.Exists(ledger) && !workspace.Panes.Any(p => p.Outbox != null && p.Outbox.Count > 0)) return;
@@ -93,6 +93,7 @@ namespace CollaborationChatPreview
             Panel.SetZIndex(connections, -1);
             stage.Children.Add(connections);
             Element<Button>("ProjectButton").Click += (sender, args) => ShowProjectMenu();
+            Element<Button>("QuestionBanner").Click += (sender,args) => AnswerOwner();
             connectButton = Element<Button>("ConnectButton");
             connectButton.Click += (sender, args) => ConnectAgents();
             Element<Button>("AgentInventoryButton").Click += (sender, args) => ShowAgentInventory();
@@ -138,6 +139,8 @@ namespace CollaborationChatPreview
                 if (item.Status == "returning") item.Status = "completed";
                 if (item.Status == "sending" || item.Status == "running") item.Status = "interrupted";
             }
+            foreach (var p in workspace.Panes.Where(p => p.Children != null))
+                foreach (var child in p.Children.Where(c => c.Active)) child.Phase = "unknown";
             SetStatus(workspace.ProjectDirectory == null ? "本机连接" : "项目 · " + workspace.ProjectDirectory);
         }
 
@@ -152,7 +155,8 @@ namespace CollaborationChatPreview
             if (pane == null) return;
             CollaborationExchange recent = LastExchange(agent);
             string state = recent == null ? null : recent.Status;
-            if (liveTurns.ContainsKey(agent) || state == "sending" || state == "running") pane.SetActivity("处理中", "TransferBrush");
+            if (pane.Data.UncertainRuns != null && pane.Data.UncertainRuns.Count != 0) pane.SetActivity("等待核对", "AttentionBrush");
+            else if (liveTurns.ContainsKey(agent) || state == "sending" || state == "running") pane.SetActivity("处理中", "TransferBrush");
             else if (pendingConnections.Contains(agent)) pane.SetActivity("检测中", "TransferBrush");
             else if (connectionResults.ContainsKey(agent))
             {
@@ -176,10 +180,11 @@ namespace CollaborationChatPreview
 
         private void UpdateConnectButton()
         {
-            connectButton.IsEnabled = MainPane.Agent != AgentKind.None && connectionRun == null && liveTurns.Count == 0
+            RefreshHub();
+            connectButton.IsEnabled = BridgeLead != AgentKind.None && connectionRun == null && liveTurns.Count == 0
                 && pendingFollowups.Count == 0 && pendingAgentSettings.Count == 0;
             connectButton.Content = connectionRun != null ? "检测中…" : connectionResults.Count == 0 ? "一键连接" : "检测连接";
-            connectButton.ToolTip = MainPane.Agent == AgentKind.None ? "先选择主 Agent" :
+            connectButton.ToolTip = BridgeLead == AgentKind.None ? "先选择主 Agent" :
                 connectionResults.Count == 0 ? "连接已打开的 Agent，不发送消息" : ConnectionSummary();
         }
 
@@ -194,7 +199,7 @@ namespace CollaborationChatPreview
             if (!connectButton.IsEnabled) return;
             connectionRun = Guid.NewGuid().ToString("N");
             connectionResults.Clear();
-            foreach (ChatPane pane in visiblePanes) pendingConnections.Add(pane.Agent);
+            foreach (ChatPane pane in visiblePanes.Where(p => !p.Hub)) pendingConnections.Add(pane.Agent);
             foreach (AgentKind agent in pendingConnections) {
                 UpdateActivity(agent);
                 if (agent != MainPane.Agent) connections.Set(agent, "connecting", MainPane.Agent);
@@ -219,7 +224,7 @@ namespace CollaborationChatPreview
             if (pendingConnections.Count != 0) return;
 
             connectionRun = null;
-            addButton.IsEnabled = MainPane.Agent != AgentKind.None && visiblePanes.Count < PaneLimit;
+            addButton.IsEnabled = (MainPane.Hub || MainPane.Agent != AgentKind.None) && visiblePanes.Count < PaneLimit;
             UpdateConnectButton();
             SetStatus(string.Format("连接检测完成 · {0}/{1} 已连接", connectionResults.Values.Count(result => result.Success), connectionResults.Count));
             status.ToolTip = ConnectionSummary();
@@ -308,6 +313,7 @@ namespace CollaborationChatPreview
         private void SendLive(PaneView pane, string original)
         {
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
+            if (MainPane.Hub) { SendDiscussion(pane, original); return; }
             AgentKind agent = pane.Data.Agent;
             AgentKind target = AgentKind.None;
             string text = original;
@@ -375,10 +381,11 @@ namespace CollaborationChatPreview
         {
             return new
             {
-                id = workspace.Id, main = MainPane.Agent.ToString(), directory = DirectoryForTurn(), collaboration = true,
+                id = workspace.Id, main = BridgeLead.ToString(), roundtable = MainPane.Hub, directory = DirectoryForTurn(), collaboration = true,
+                delegationLimit = workspace.DelegationLimit,
                 filePolicies = visiblePanes.Where(p => p.Agent != AgentKind.None && p.FilePolicy != null).ToDictionary(p => p.Agent.ToString(), p => p.FilePolicy),
                 directories = visiblePanes.Where(p => p.Agent != AgentKind.None).ToDictionary(p => p.Agent.ToString(), PaneDirectory),
-                agents = visiblePanes.Select(item => item.Agent.ToString()).ToArray(),
+                agents = visiblePanes.Where(p => !p.Hub).Select(item => item.Agent.ToString()).ToArray(),
                 rosterNotice = workspace.RosterNotice,
                 confirmBinding = true,
                 missingBindings = workspace.Panes.Where(pane => pane.Agent != AgentKind.None && string.IsNullOrEmpty(pane.SessionId) &&
@@ -422,7 +429,7 @@ namespace CollaborationChatPreview
 
         private void SyncVisibleAgents()
         {
-            if (!bridge.IsRunning || MainPane.Agent == AgentKind.None) return;
+            if (!bridge.IsRunning || BridgeLead == AgentKind.None) return;
             try { BridgeNotify(new { type = "sync", workspace = BridgeSettings() }); }
             catch (Exception error) { if (!IsBridgeError(error)) throw; SetStatus(error.Message); }
         }
@@ -492,9 +499,10 @@ namespace CollaborationChatPreview
             string source = Read(packet, "source");
             AgentKind senderAgent;
             string senderName = Enum.TryParse(source, out senderAgent) ? PaneView.AgentName(senderAgent) : null;
+            if (HandleDiscussionEvent(pane, packet, type, run, text)) return;
             if (type == "received")
             {
-                if (pane.Data.Outbox != null && pane.Data.Outbox.RemoveAll(e => e.Id == run) > 0) Persist();
+                if (pane.Data.Outbox != null && pane.Data.Outbox.RemoveAll(e => e.Id == run) > 0) ScheduleHistorySave();
                 return;
             }
             if (type == "nativeRetry")
@@ -514,6 +522,11 @@ namespace CollaborationChatPreview
                 if (connectionRun != null && connectionRun == run) SaveConnectionResult(agent, ReadFlag(packet, "ok"), text, ReadFlag(packet, "notInstalled"));
                 return;
             }
+            if (type == "delivery") {
+                var exchange = workspace.Exchanges.LastOrDefault(item => item.Id == run);
+                if (exchange != null) { exchange.Delivery = Read(packet, "phase"); ScheduleHistorySave(); }
+                return;
+            }
             if (type == "link") { ReceiveLink(agent, senderAgent, run, Read(packet, "phase"), text); return; }
             object remaining;
             if (packet.TryGetValue("remaining", out remaining) && remaining is int)
@@ -525,8 +538,11 @@ namespace CollaborationChatPreview
             }
             if (type == "queued")
             {
+                string pending;
+                if (liveTurns.TryGetValue(agent, out pending) && pending == run) { liveTurns.Remove(agent); UpdateConnectButton(); }
                 AppendInput(pane, run, text, senderName);
-                SetStatus(AgentCatalog.Provider(pane.Data.Agent) == AgentKind.Codex ? "追加消息已提交，等待插话或自动续发。" : "追加消息已排队，本轮结束后自动发送。");
+                SetStatus(pane.Data.UncertainRuns != null && pane.Data.UncertainRuns.Count > 0 ? "消息已排队。请在面板菜单核对旧回合后放行。" :
+                    AgentCatalog.Provider(pane.Data.Agent) == AgentKind.Codex ? "追加消息已提交，等待插话或自动续发。" : "追加消息已排队，本轮结束后自动发送。");
                 return;
             }
             if (type == "steered")
@@ -570,6 +586,7 @@ namespace CollaborationChatPreview
             }
             if (type == "progressState")
             {
+                if (questions.Any(q => Read(q,"agent") == agent.ToString() && !ReadFlag(q,"plain"))) return;
                 string detail = Read(packet, "activity") == "tool" ? "工具活动" : "原生会话活动";
                 pane.SetActivity("处理中", "TransferBrush", detail + " · " + DateTime.Now.ToString("HH:mm:ss"));
                 return;
@@ -624,6 +641,10 @@ namespace CollaborationChatPreview
                 }
                 SetStatus(liveTurns.Count != 0 ? "Agent 正在处理请求" :
                     pendingFollowups.Count != 0 ? "追加消息等待续发" : success ? "回复已完成" : text);
+                if (pane.Data.UncertainRuns != null && pane.Data.UncertainRuns.Count > 0) {
+                    pane.SetActivity("等待核对", "AttentionBrush");
+                    SetStatus("有消息送达不明。请在面板菜单核对原回合，后续消息已暂停。");
+                }
                 if (Persist() && phase != null) AckRun(pane, run, phase);
             }
         }
@@ -661,6 +682,9 @@ namespace CollaborationChatPreview
             string phase = Read(packet, "phase");
             string active;
             NoteUncertain(pane.Data, run, phase);
+            var exchange = workspace.Exchanges.LastOrDefault(item => item.Id == run);
+            if (exchange != null) exchange.Status = phase == "done" ? "completed" : phase;
+            if (phase == "unknown") SetStatus("消息是否送达尚未确认。请在本轮结束后打开面板菜单核对。");
             bool tracking = liveTurns.TryGetValue(pane.Data.Agent, out active) && active == run;
             if (tracking) { liveTurns.Remove(pane.Data.Agent); pane.SetBusy(pendingFollowups.Contains(pane.Data.Agent)); }
             if (MarkRun(pane, run + "/" + phase))
@@ -691,10 +715,80 @@ namespace CollaborationChatPreview
                 CollaborationExchange item = workspace.Exchanges.LastOrDefault(old => old.Target == target && old.Id == id);
                 if (item == null) return;
                 item.Status = phase == "returning" ? "completed" : phase;
+                if (phase == "returning" || phase == "failed" || phase == "cancelled") item.FinishedAt = DateTime.UtcNow;
             }
             connections.Set(target, phase, senderAgent);
             UpdateActivity(target);
             Persist();
+        }
+
+        private static string ExchangeState(string phase)
+        {
+            switch (phase)
+            {
+                case "sending": return "派发中";
+                case "queued": return "排队中";
+                case "running": return "处理中";
+                case "done": case "completed": return "已完成";
+                case "cancelled": return "已停止";
+                case "failed": return "失败";
+                case "resolved": return "已核对";
+                default: return "待核对";
+            }
+        }
+
+        private string CollaborationSummary()
+        {
+            var lines = workspace.Exchanges.Select((item, n) => {
+                string stamp = item.FinishedAt.HasValue ? " · " + item.FinishedAt.Value.ToLocalTime().ToString("MM-dd HH:mm:ss") : "";
+                string receipt = string.IsNullOrEmpty(item.Delivery) ? "" : " · 回信" + ExchangeState(item.Delivery);
+                string id = item.Id ?? "";
+                return "#" + (n + 1) + "  " + PaneView.AgentName(item.Source) + " → " + PaneView.AgentName(item.Target) +
+                    " · " + ExchangeState(item.Status) + stamp + receipt + "  [" + id.Substring(0, Math.Min(8, id.Length)) + "]";
+            }).Reverse();
+            return string.Join(Environment.NewLine, lines);
+        }
+
+        private void AddCollaborationMenu(ContextMenu menu)
+        {
+            AddMenuItem(menu, "协作任务概览", () => {
+                var dialog = SurfaceDialog.NewWindow(this, "协作任务概览", 650);
+                var panel = SurfaceDialog.Frame();
+                var layout = new StackPanel();
+                layout.Children.Add(SurfaceMenus.Text("协作任务概览", "TextBrush", 16, true));
+                var hint = SurfaceMenus.Text("按派发顺序编号，新任务在前。时间为任务结束时间。回信已完成表示接收方已处理。", "MutedBrush", 12);
+                hint.Margin = new Thickness(0, 8, 0, 12);
+                hint.TextWrapping = TextWrapping.Wrap;
+                layout.Children.Add(hint);
+                var rows = SurfaceMenus.Text(workspace.Exchanges.Count == 0 ? "当前对话还没有委派记录。" : CollaborationSummary(), "TextBrush", 13);
+                rows.TextWrapping = TextWrapping.Wrap;
+                rows.LineHeight = 25;
+                layout.Children.Add(new ScrollViewer { Content = rows, MaxHeight = Math.Max(72, dialog.MaxHeight - 205),
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+                var close = new Button { Content = "关闭", IsCancel = true, HorizontalAlignment = HorizontalAlignment.Right,
+                    Style = (Style)dialog.FindResource("QuietButton"), Margin = new Thickness(0, 12, 0, 0) };
+                layout.Children.Add(close);
+                panel.Child = layout;
+                dialog.Content = panel;
+                dialog.ShowDialog();
+            });
+            var limit = new MenuItem { Header = "每轮委派上限", InputGestureText = workspace.DelegationLimit == 0 ? "不限" : workspace.DelegationLimit + " 次",
+                ToolTip = "从一次用户请求开始，主框和子框共享委派次数。自动回信和重试不重复计数。", IsEnabled = liveTurns.Count == 0 && pendingFollowups.Count == 0 };
+            foreach (int value in new[] { 0, 3, 6, 12, 24 }) {
+                int count = value;
+                var option = new MenuItem { Header = count == 0 ? "不限" : count + " 次", IsCheckable = true, IsChecked = workspace.DelegationLimit == count };
+                option.Click += (sender, args) => {
+                    if (liveTurns.Count != 0 || pendingFollowups.Count != 0) return;
+                    int previous = workspace.DelegationLimit;
+                    workspace.DelegationLimit = count;
+                    if (!state.Conversations.Contains(workspace)) RememberWorkspace();
+                    if (!Persist()) { workspace.DelegationLimit = previous; return; }
+                    SyncVisibleAgents();
+                    SetStatus("每轮委派上限 · " + option.Header);
+                };
+                limit.Items.Add(option);
+            }
+            menu.Items.Add(limit);
         }
 
         private void Append(PaneView pane, string text, string speaker, bool outgoing)
@@ -729,6 +823,7 @@ namespace CollaborationChatPreview
                 UpdateConnectButton();
                 SetStatus("本机连接中断，请重新打开 Agent 设置。");
             }
+            ClearQuestions();
             approvalRequests.Clear();
             if (connectionRun != null) FailPendingConnectionChecks("本机连接进程已中断。可以重新检测。");
             if (liveTurns.Count == 0 && pendingFollowups.Count == 0) return;

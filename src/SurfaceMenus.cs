@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -75,16 +76,56 @@ namespace CollaborationChatPreview
             return label;
         }
 
+        private static readonly Lazy<BitmapSource> GptMark = new Lazy<BitmapSource>(() =>
+        {
+            using (Stream stream = typeof(SurfaceMenus).Assembly.GetManifestResourceStream("ChatGPT-White.ico"))
+            {
+                var decoder = new IconBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                var frame = decoder.Frames.OrderByDescending(f => f.PixelWidth).First();
+                frame.Freeze();
+                return frame;
+            }
+        });
+
         public static FrameworkElement AgentIcon(AgentKind agent, double size = 31)
         {
             agent = AgentCatalog.Provider(agent);
             var icon = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size >= 30 ? 9 : 7), VerticalAlignment = VerticalAlignment.Center };
+            // Use the same high-contrast mark at startup and after native discovery.
+            if (agent == AgentKind.Codex)
+            {
+                double side = Math.Round(size * .78);
+                var image = new Image { Source = GptMark.Value, Width = side, Height = side,
+                    Stretch = Stretch.Uniform, SnapsToDevicePixels = true };
+                RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+                icon.Background = new SolidColorBrush(Color.FromRgb(16, 17, 20));
+                icon.BorderBrush = new SolidColorBrush(Color.FromRgb(75, 82, 94));
+                icon.BorderThickness = new Thickness(1);
+                icon.Child = image;
+                return icon;
+            }
             icon.SetResourceReference(Border.BackgroundProperty, "InputBrush");
             var fallback = Text(agent == AgentKind.None ? "·" : AgentCatalog.Get(agent).Badge, "TextBrush", size < 27 ? 11 : 13, true);
             fallback.HorizontalAlignment = HorizontalAlignment.Center;
             fallback.VerticalAlignment = VerticalAlignment.Center;
             icon.Child = fallback;
-            if (agent == AgentKind.Codex || agent == AgentKind.Dsh || agent == AgentKind.Antigravity)
+            if (agent != AgentKind.None) {
+                var color=PaneView.Accent(agent);
+                icon.Background = new SolidColorBrush(Color.FromRgb((byte)(color.R*.22),(byte)(color.G*.22),(byte)(color.B*.22)));
+                icon.BorderBrush = new SolidColorBrush(Color.FromArgb(145,color.R,color.G,color.B));
+                icon.BorderThickness = new Thickness(1);
+                fallback.Foreground = new SolidColorBrush(Color.FromRgb((byte)(color.R*.68+80),(byte)(color.G*.68+80),(byte)(color.B*.68+80)));
+                fallback.FontFamily = new FontFamily("Segoe UI Symbol, Segoe UI");
+                fallback.FontWeight = FontWeights.Bold;
+                switch (agent) {
+                    case AgentKind.ClaudeCode: fallback.Text="✳"; break;
+                    case AgentKind.GeminiCli: fallback.Text="✦"; break;
+                    case AgentKind.OpenCode: fallback.Text="◩"; break;
+                    case AgentKind.QwenCode: fallback.Text="✩"; break;
+                }
+                fallback.FontSize = size*.57;
+            }
+            if (agent == AgentKind.Dsh || agent == AgentKind.Antigravity)
                 SetNativeIcon(icon, agent, size);
             return icon;
         }
@@ -122,7 +163,7 @@ namespace CollaborationChatPreview
             ImageSource image = await load.ConfigureAwait(false);
             if (image == null || badge.Dispatcher.HasShutdownStarted) return;
             await badge.Dispatcher.InvokeAsync(() =>
-                badge.Child = new Image { Source = image, Width = size - 5, Height = size - 5, Stretch = Stretch.Uniform,
+                badge.Child = new Image { Source = image, Width = size - 4, Height = size - 4, Stretch = Stretch.Uniform,
                     HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
         }
 

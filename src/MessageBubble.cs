@@ -33,7 +33,7 @@ namespace CollaborationChatPreview
             speaker = new TextBlock
             {
                 Text = (terminal && message.FromUser ? "› " : "") + (message.Speaker ?? (message.FromUser ? "你" : "演示回复")) +
-                    (message.IsFinalReply ? " · 最终回复" : "") + " · " + message.CreatedAt.ToLocalTime().ToString("HH:mm"),
+                    (message.IsFinalReply && message.Author == AgentKind.None ? " · 最终回复" : "") + " · " + message.CreatedAt.ToLocalTime().ToString("HH:mm"),
                 FontSize = message.IsFinalReply ? 11 : 10,
                 FontWeight = message.IsFinalReply ? FontWeights.SemiBold : FontWeights.Normal,
                 TextAlignment = message.FromUser && !terminal ? TextAlignment.Right : TextAlignment.Left,
@@ -67,6 +67,14 @@ namespace CollaborationChatPreview
                 header.Children.Add(markRead);
                 header.Children.Add(speaker);
                 Children.Add(header);
+            }
+            else if (message.Author != AgentKind.None) {
+                var row = new DockPanel();
+                var logo = SurfaceMenus.AgentIcon(message.Author,20);
+                logo.Margin=new Thickness(0,0,5,3);
+                DockPanel.SetDock(logo,Dock.Left);row.Children.Add(logo);
+                speaker.FontSize=12;speaker.FontWeight=FontWeights.SemiBold;
+                row.Children.Add(speaker);Children.Add(row);
             }
             else Children.Add(speaker);
             Children.Add(bubble);

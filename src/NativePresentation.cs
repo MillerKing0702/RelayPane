@@ -24,24 +24,47 @@ namespace CollaborationChatPreview
         {
             return kind==AgentKind.Dsh || kind==AgentKind.OpenCode || kind==AgentKind.Hermes || kind==AgentKind.QwenCode || kind==AgentKind.GeminiCli || kind==AgentKind.ClaudeCode;
         }
+        internal static Color Accent(AgentKind agent)
+        {
+            switch(AgentCatalog.Provider(agent)) {
+                case AgentKind.Codex: return Color.FromRgb(123,196,255);
+                case AgentKind.Dsh: return Color.FromRgb(79,125,255);
+                case AgentKind.Antigravity: return Color.FromRgb(248,145,80);
+                case AgentKind.ClaudeCode: return Color.FromRgb(225,121,91);
+                case AgentKind.GeminiCli: return Color.FromRgb(153,140,255);
+                case AgentKind.Hermes: return Color.FromRgb(234,189,91);
+                case AgentKind.OpenCode: return Color.FromRgb(186,200,222);
+                case AgentKind.QwenCode: return Color.FromRgb(171,110,249);
+                default: return Color.FromRgb(141,159,202);
+            }
+        }
+        internal static Brush Identity(AgentKind agent)
+        {
+            if (AgentCatalog.Provider(agent)==AgentKind.Antigravity) {
+                var gradient = new LinearGradientBrush();
+                gradient.StartPoint=new Point(0,0);gradient.EndPoint=new Point(.02,1);
+                gradient.GradientStops.Add(new GradientStop(Color.FromRgb(240,96,78),0));
+                gradient.GradientStops.Add(new GradientStop(Color.FromRgb(255,195,67),.3));
+                gradient.GradientStops.Add(new GradientStop(Color.FromRgb(78,197,174),.6));
+                gradient.GradientStops.Add(new GradientStop(Color.FromRgb(88,148,255),1));
+                gradient.Freeze();return gradient;
+            }
+            var solid=new SolidColorBrush(Accent(agent));solid.Freeze();return solid;
+        }
         private void StyleProvider()
         {
             if(styledAgent==Data.Agent)return;
             styledAgent=Data.Agent;
             var kind=AgentCatalog.Provider(Data.Agent);
-            Color color;
-            switch(kind) {
-                case AgentKind.Dsh: color=Color.FromRgb(91,143,246); break;
-                case AgentKind.Antigravity: color=Color.FromRgb(137,155,250);break;
-                case AgentKind.ClaudeCode: color=Color.FromRgb(208,140,109);break;
-                case AgentKind.GeminiCli: color=Color.FromRgb(103,161,240);break;
-                case AgentKind.Hermes: color=Color.FromRgb(207,172,101);break;
-                case AgentKind.OpenCode: color=Color.FromRgb(165,179,191);break;
-                case AgentKind.QwenCode: color=Color.FromRgb(165,134,242);break;
-                default:color=Color.FromRgb(102,196,171);break;
-            }
+            var color=Accent(kind);
             providerAccent=new SolidColorBrush(color);providerAccent.Freeze();
-            var stripe=Element<Border>("ProviderStripe");stripe.Background=providerAccent;
+            var stripe=Element<Border>("ProviderStripe");stripe.Background=Identity(kind);stripe.Width=4;
+            if (kind!=AgentKind.None) {
+                var border=new SolidColorBrush(Color.FromArgb(150,color.R,color.G,color.B));border.Freeze();
+                Container.BorderBrush=border;
+                Element<Border>("PaneHeader").Background=new SolidColorBrush(Color.FromArgb(24,color.R,color.G,color.B));
+                sendButton.Background=new SolidColorBrush(Color.FromRgb((byte)(color.R*.53),(byte)(color.G*.53),(byte)(color.B*.53)));
+            }
             stripe.Visibility=kind==AgentKind.None?Visibility.Collapsed:Visibility.Visible;
             Element<TextBlock>("Heading").FontFamily=new FontFamily(TerminalStyle(kind)?"Cascadia Mono, Consolas, Microsoft YaHei UI":"Segoe UI, Microsoft YaHei UI");
             Element<TextBlock>("Heading").ToolTip=kind==AgentKind.None?null:AgentCatalog.Get(kind).FullName;
@@ -119,7 +142,9 @@ namespace CollaborationChatPreview
             liveDetails.Tag=rows;
             var last=rows.Last();
             var thinking=rows.LastOrDefault(r=>r.Kind=="thought" || r.Kind=="summary");
-            liveDetails.Header=Name+" · "+(thinking!=null && thinking!=last ? thinking.Label+" · " : "")+last.Label+(last.Kind=="tool" && !string.IsNullOrEmpty(last.Status)?" · "+last.Status:"");
+            string title=Name+" · "+(thinking!=null && thinking!=last ? thinking.Label+" · " : "")+last.Label+(last.Kind=="tool" && !string.IsNullOrEmpty(last.Status)?" · "+last.Status:"");
+            liveDetails.Header = title.Length > 35 ? title.Substring(0,34)+"…" : title;
+            liveDetails.ToolTip=title;
             if(liveDetails.IsExpanded) {
                 var body=liveDetails.Content as TextBox;
                 if(body==null)liveDetails.Content=DetailText(FormatRows(rows));else body.Text=FormatRows(rows);

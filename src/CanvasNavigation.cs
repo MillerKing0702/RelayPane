@@ -128,9 +128,12 @@ namespace CollaborationChatPreview
         {
             if (viewport == null || placement == null || WindowState == WindowState.Minimized ||
                 viewport.ActualWidth < 2 || viewport.ActualHeight < 2) return;
-            if (autoFit)
-                zoom = WorkspaceLayout.Clamp(Math.Min((viewport.ActualWidth-18)/placement.Extent.Width,
-                    (viewport.ActualHeight-28)/placement.Extent.Height), .06, 1);
+            if (autoFit) {
+                var scene = SceneBounds();
+                cameraCenter = new Point(scene.Left+scene.Width/2,scene.Top+scene.Height/2) - placement.Center;
+                zoom = WorkspaceLayout.Clamp(Math.Min((viewport.ActualWidth-18)/scene.Width,
+                    (viewport.ActualHeight-28)/scene.Height), .06, 1);
+            }
             var target=placement.Center+cameraCenter;
             Point center=ViewCenter();
             var m=new Matrix(zoom,0,0,zoom,center.X-target.X*zoom,center.Y-target.Y*zoom);

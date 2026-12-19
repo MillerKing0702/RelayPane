@@ -23,8 +23,8 @@ namespace CollaborationChatPreview
         {
             var result = new WorkspaceLayout();
             var workers = panes.Where(p => p != main).ToList();
-            var sizes = panes.ToDictionary(p=>p,p=>new Size(Clamp(p.Width>0?p.Width:p==main?560:350,MinWidth,MaxWidth),
-                Clamp(p.Height>0?p.Height:p==main?420:286,MinHeight,MaxHeight)));
+            var sizes = panes.ToDictionary(p=>p,p=>new Size(Clamp(p.Width>0?p.Width:p.Hub?610:p==main?560:370,p.Hub?425:MinWidth,MaxWidth),
+                Clamp(p.Height>0?p.Height:p.Hub?486:p==main?420:320,p.Hub?410:MinHeight,MaxHeight)));
             var positions = new Dictionary<ChatPane,Vector> { {main,new Vector()} };
             var available = Enumerable.Range(0,8).ToList();
             var order = Orders[workers.Count].Concat(available).Distinct().ToList();

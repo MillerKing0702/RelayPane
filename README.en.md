@@ -1,16 +1,16 @@
-# RelayPane 1.1
+# RelayPane 1.2
 
 [简体中文](README.md) · **English**
 
-RelayPane is a Windows desktop app for coordinating multiple AI agents in one workspace. Choose a lead agent to assign work and summarize results. You can also ask a supporting agent to take over directly.
+RelayPane is a Windows desktop app for coordinating multiple AI agents in one workspace. Address independent participants in the central conversation. A project lead coordinates discussion and summarizes the evidence. The human decides unresolved questions.
 
-![A coordinator delegates to a worker while two workers exchange messages](docs/media/workspace-1.1.png)
+![A discussion and linked read-only Codex child tasks](docs/media/discussion-work.png)
 
-> The 1.1 preview uses sample messages. [Eight-worker overview](docs/media/workspace-1.1-overview.png) · [Earlier UI demo](docs/media/workspace-demo.gif) · [Dark workspace](docs/media/workspace-dark.png) · [Installation check](docs/media/install-check.png)
+> The examples use simulated events. [Start a conversation](docs/media/discussion-start.png) · [Eight participants](docs/media/discussion-all.png) · [Earlier UI demo](docs/media/workspace-demo.gif) · [Dark workspace](docs/media/workspace-dark.png) · [Installation check](docs/media/install-check.png)
 
 ## What it does
 
-- **Work together in one window.** Use a chat coordinator and all eight supported workers, with independent sessions for a coordinator and worker from the same provider and follow assignments, replies, and progress across agents.
+- **Work together in one window.** New conversations open one central conversation and up to eight independent agents, one pane per client.
 - **Resize docked panes.** The coordinator sits at the center of a pannable canvas. Drag empty space to pan and use the wheel to zoom around the pointer. Shift + wheel scrolls a chat. Use the overview control to fit every pane or click the percentage to center the coordinator at 100%. Drag any bottom-right grip to resize. Active peers share one wire, with arrows following each transfer.
 - **Native activity.** Expand client-visible ACP thinking, Codex summaries, tool activity and plans as reported by the provider. Thinking chunks and tool output stay in the live pane and are excluded from task journals and peer replies.
 - **Choose a directory per pane.** New conversations default to separate directories. Choose a folder before binding a native session. Existing sessions retain their original directories. Hermes uses the corresponding mount path in WSL.
@@ -20,11 +20,25 @@ RelayPane is a Windows desktop app for coordinating multiple AI agents in one wo
 ## Quick start
 
 1. Install .NET Framework 4.8 and Node.js 20 or newer on Windows.
-2. Use the 1.1 Windows ZIP. Public builds are listed in [Releases](https://github.com/MillerKing0702/RelayPane/releases). Unzip it, open the `RelayPane-1.1` folder, and run `RelayPane.exe`. You can also build from source using the instructions below.
+2. Use the 1.2 Windows ZIP. Public builds are listed in [Releases](https://github.com/MillerKing0702/RelayPane/releases). Unzip it, open the `RelayPane-1.2` folder, and run `RelayPane.exe`. You can also build from source using the instructions below.
 3. Open the installation check to find the agents you need, then install and sign in to them. The one-click check looks for local entry points. The connection check in the chat view connects to the selected agent.
-4. Start a new conversation, choose a lead agent and any supporting agents, and select a working directory under the project menu. Chat as usual or type `@AgentName` to assign work directly.
+4. Choose directories before starting a native session. Start a new conversation and type `@Codex` followed by your request. The first recipient becomes the default lead. The lead selector changes the recipient of unaddressed messages without replacing anyone's session.
+
+### Discussions
+
+- Use `@Codex@Antigravity, check the evidence` for independent replies or `@all` for all open members. Each recipient can spend quota. Press Tab to complete a name. The quote control copies the previous message into your draft for review.
+- Click the orange banner to answer `ask_owner` directly. Replies go to the requesting participant only and never change file permissions. Clients can also start a message with `@主人 ` to request your input.
+- When Codex reports native child activity, a read-only panel shows up to 48 recent children with status, available tool labels and brief results. Availability depends on the native protocol.
+- Participants can coordinate desktop input, GPU use and file writes with `claim_resource` and `release_resource`. This relies on client cooperation. It cannot enforce exclusivity in the operating system.
+- The first run copies old history to `history-1.2.json`. Existing conversations retain their layout and native session bindings. Choose a new conversation for the central composer.
 
 ## Long-running collaboration
+
+Open **⋯ → 协作任务概览** in the central pane for a snapshot of assignments, ordered by dispatch. Each row identifies both panes, the first eight characters of the task ID, the finish time when available, and any recorded delivery status for the automatic reply.
+
+Use **每轮委派上限** to choose 3, 6, 12, 24 or unlimited assignments per user request. The default is unlimited. Synchronous calls and asynchronous assignments, including peer referrals, share this budget. Retries with the same task ID do not count twice. Automatic replies do not use any of the 12 regular input slots. Processing a reply can consume provider quota even when a delegation limit is set.
+
+Requests arriving during a model change wait until settings finish applying. An unconfirmed send or mid-turn message pauses subsequent submissions to that pane. Verify the native session before releasing the queue. Removing a conversation from the list may leave copies in local journals, backups and native sessions.
 
 Workers can append attributed messages using `send_to_agent`. The tool returns a task ID and delivers the result to the sender. Use `task_status` to retrieve the complete result, and reuse the same requestKey for retries. The coordinator chats with the user, assigns execution, and summarizes results.
 
@@ -56,6 +70,7 @@ node --test
 .\Build.ps1
 .\tests\HistoryCompatibility.ps1
 .\tests\PaneLayout.ps1
+.\tests\Discussion.ps1
 ```
 
 The build produces `bin/RelayPane.exe`. The build script downloads pinned NuGet dependency versions and verifies their SHA-256 hashes.
@@ -70,7 +85,7 @@ The build produces `bin/RelayPane.exe`. The build script downloads pinned NuGet 
 | `docs` | Interface demos and third-party notices |
 | `scripts` | Dependency download and Windows packaging scripts |
 
-`Build.ps1` and `Export-Source.ps1` are in the repository root. After building, run `scripts/Package-Windows.ps1` to create the Windows ZIP. The ZIP extracts into a single top-level folder named `RelayPane-1.1`.
+`Build.ps1` and `Export-Source.ps1` are in the repository root. After building, run `scripts/Package-Windows.ps1` to create the Windows ZIP. The ZIP extracts into a single top-level folder named `RelayPane-1.2`.
 
 ## Local data and permissions
 

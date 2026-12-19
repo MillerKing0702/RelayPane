@@ -62,7 +62,7 @@ namespace CollaborationChatPreview
             scroll = Element<ScrollViewer>("MessageScroll");
             messages = Element<StackPanel>("Messages");
             placeholder = Element<TextBlock>("Placeholder");
-            if (Data.IsMain) placeholder.Text = "写消息…  ·  @Agent 直接派发";
+            if (Data.IsMain) placeholder.Text = Data.Hub ? "写给负责人，或 @Codex @DSH 一起讨论…" : "写消息…  ·  @Agent 直接派发";
             headerRow = (RowDefinition)Container.FindName("HeaderRow");
             inputArea = Element<Border>("InputArea");
             activity = Element<TextBlock>("Activity");
@@ -137,28 +137,40 @@ namespace CollaborationChatPreview
             {
                 var icon = Element<ContentControl>("ProviderIcon");
                 icon.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
-                icon.Content = selected ? SurfaceMenus.AgentIcon(Data.Agent, 23) : null;
+                icon.Content = selected ? SurfaceMenus.AgentIcon(Data.Agent, 28) : null;
                 shownIcon = Data.Agent;
                 currentSettingsCaption = Data.SettingsCaption;
                 settingsAvailable = true;
             }
             Element<TextBlock>("Heading").Text = Name;
             StyleProvider();
-            Element<Border>("MainTag").Visibility = Data.IsMain && selected ? Visibility.Visible : Visibility.Collapsed;
-            Element<StackPanel>("ChooseAgent").Visibility = selected ? Visibility.Collapsed : Visibility.Visible;
-            Options.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            if (Data.IsMain) Element<Border>("MainTag").Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            Element<StackPanel>("ChooseAgent").Visibility = selected || Data.Hub ? Visibility.Collapsed : Visibility.Visible;
+            Options.Visibility = selected || Data.Hub ? Visibility.Visible : Visibility.Collapsed;
+            if (Data.Hub) {
+                Element<StackPanel>("DiscussionActions").Visibility = Visibility.Visible;
+                Element<StackPanel>("StartDiscussion").Visibility = messages.Children.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                Element<Button>("Quote").IsEnabled = Data.Messages.Count > 0;
+            }
             SettingsButton.Visibility = selected && AgentCatalog.Provider(Data.Agent) != AgentKind.Hermes && settingsAvailable ? Visibility.Visible : Visibility.Collapsed;
             RefreshSettingsCaption();
             Element<TextBlock>("EmptyConversation").Visibility = selected && messages.Children.Count == 0 && streaming == null ? Visibility.Visible : Visibility.Collapsed;
-            inputArea.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
-            scroll.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            inputArea.Visibility = selected || Data.Hub ? Visibility.Visible : Visibility.Collapsed;
+            scroll.Visibility = selected || (Data.Hub && messages.Children.Count > 0) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void Send(Action<PaneView, string> onMessage)
         {
             string text = Composer.Text;
-            if (Data.Agent == AgentKind.None || string.IsNullOrWhiteSpace(text)) return;
+            if ((!Data.Hub && Data.Agent == AgentKind.None) || string.IsNullOrWhiteSpace(text)) return;
             onMessage(this, text);
+        }
+
+        public void RemoveUnsent()
+        {
+            if (Data.Messages.Count > 0) Data.Messages.RemoveAt(Data.Messages.Count-1);
+            if (messages.Children.Count > 0) messages.Children.RemoveAt(messages.Children.Count-1);
+            Refresh();
         }
 
         public void AddMessage(ChatMessage message)
@@ -173,7 +185,7 @@ namespace CollaborationChatPreview
 
         private bool ShowsMessage(ChatMessage message)
         {
-            if (!Data.IsMain || message.FromUser || string.IsNullOrEmpty(message.Speaker)) return true;
+            if (Data.Hub || !Data.IsMain || message.FromUser || string.IsNullOrEmpty(message.Speaker)) return true;
             int separator = message.Speaker.IndexOf(" → ", StringComparison.Ordinal);
             if (separator < 1 || message.Speaker.Substring(separator + 3) != Name) return true;
             string sender = message.Speaker.Substring(0, separator);
@@ -293,8 +305,12 @@ namespace CollaborationChatPreview
 
         internal void ScrollToEnd()
         {
-            Container.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)(() => scroll.ScrollToEnd()));
+            if (scrollPending) return;
+            scrollPending = true;
+            Container.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)(() => { scrollPending = false; scroll.ScrollToEnd(); }));
         }
+
+        private bool scrollPending;
 
         private void ResizePane(double height)
         {
@@ -312,7 +328,9 @@ namespace CollaborationChatPreview
                 sendButton.Padding = compact ? new Thickness(7, 1, 7, 1) : new Thickness(12, 6, 12, 6);
                 ScrollToEnd();
             }
-            bool narrow = Container.ActualWidth > 0 && Container.ActualWidth < 220;
+            bool narrow = Container.ActualWidth > 0 && Container.ActualWidth < 300;
+            if (!Data.Hub) Element<ContentControl>("ProviderIcon").Visibility=Data.Agent == AgentKind.None || Container.ActualWidth < 250 ? Visibility.Collapsed : Visibility.Visible;
+            if (!Data.IsMain) Element<TextBlock>("GrabMark").Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
             stopButton.Content = narrow ? "■" : "停止";
             stopButton.MinWidth = narrow ? 25 : 43;
             stopButton.MinHeight = sendButton.MinHeight;

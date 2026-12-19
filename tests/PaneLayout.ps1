@@ -13,6 +13,8 @@ try {
     $storeType = TypeOf 'StateStore'
     $kind = TypeOf 'AgentKind'
     $winType = TypeOf 'ChatWindow'
+    $legacy = '{"ActiveConversationId":"legacy","Conversations":[{"Id":"legacy","Title":"legacy","Panes":[{"Agent":0,"IsMain":true,"Messages":[]}]}]}'
+    [IO.File]::WriteAllText((Join-Path $fixture 'history.json'),$legacy)
     $store = $storeType.GetConstructor(@([string])).Invoke(@($fixture))
     $window = $winType.GetConstructor(@($storeType)).Invoke(@($store))
     $flags = [Reflection.BindingFlags]'Instance,NonPublic'
@@ -171,8 +173,20 @@ try {
         $choice.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.MenuItem]::ClickEvent)))
         if($pane.FilePolicy -ne 'workspace-write'){throw 'Permission selection failed'}
     }
+    $reviewMenu=New-Object Windows.Controls.ContextMenu
+    InvokeWindow 'AddCollaborationMenu' @(,$reviewMenu.PSObject.BaseObject)
+    if ($reviewMenu.Items.Count -ne 2 -or $reviewMenu.Items[1].Items.Count -ne 5) {throw 'Missing task overview or limits'}
+    $reviewMenu.Items[1].Items[1].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.MenuItem]::ClickEvent)))
+    if ($room.DelegationLimit -ne 3) {throw 'Delegation limit not applied'}
+    $exchange=[Activator]::CreateInstance((TypeOf 'CollaborationExchange'))
+    $exchange.Id='1234567890'; $exchange.Source=Agent 'Codex'; $exchange.Target=Agent 'Dsh'
+    $exchange.Status='completed'; $exchange.Delivery='queued'; $exchange.FinishedAt=[DateTime]::UtcNow
+    $room.Exchanges.Add($exchange)
+    if ((InvokeWindow 'CollaborationSummary' @()) -notmatch '12345678') {throw 'Missing stable task identifier'}
     InvokeWindow 'RememberWorkspace' @()
     $saved=$store.Load().Conversations | Where-Object Id -eq $room.Id
+    if ($saved.DelegationLimit -ne 3 -or $saved.Exchanges[-1].Delivery -ne 'queued' -or !$saved.Exchanges[-1].FinishedAt) {throw 'Collaboration settings lost on reload'}
+    'Task overview, receipt status and delegation limit persisted.'
     if([Math]::Abs($saved.CanvasZoom-1.45) -gt .001 -or [Math]::Abs($saved.CanvasX-$room.CanvasX) -gt .001){throw 'Camera state not saved'}
     if($saved.Panes[0].Width -ne 680 -or $saved.Panes[1].Height -ne 305 -or $saved.Panes[0].FilePolicy -ne 'workspace-write'){throw 'Pane state lost on reload'}
     'WPF layout passed: nine panes, real resize handlers, wide and narrow viewports, 144 directed routes, independent sizes and saved permissions.'

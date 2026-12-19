@@ -256,6 +256,8 @@
         <TextBlock x:Name="Status" Text="本机连接" Foreground="{DynamicResource MutedBrush}" FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
     </DockPanel>
 
+    <Button Grid.Row="1" Panel.ZIndex="3" x:Name="QuestionBanner" Visibility="Collapsed" Style="{StaticResource AccentButton}"
+        Margin="12" VerticalAlignment="Top" HorizontalAlignment="Center" Padding="14,8" ToolTip="查看提问并直接答复"/>
     <Grid x:Name="HistoryLayer" Grid.RowSpan="3" Panel.ZIndex="5" Visibility="Collapsed">
         <Border x:Name="HistoryBackdrop" Background="{DynamicResource ScrimBrush}" />
         <Border HorizontalAlignment="Left" Width="304" Margin="10,61,0,10" CornerRadius="14" Background="{DynamicResource MenuBrush}"

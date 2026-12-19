@@ -69,7 +69,7 @@ namespace CollaborationChatPreview
             string node = FindNode();
             if (node == null) throw new InvalidOperationException("找不到本机 Node.js。Agent 连接需要 Node.js 20 或更新版本。");
             Directory.CreateDirectory(directory);
-            string script = Path.Combine(directory, "agent-bridge-1.1.cjs");
+            string script = Path.Combine(directory, "agent-bridge-1.2.cjs");
             string endpoint = Path.Combine(directory, "endpoint-" + Guid.NewGuid().ToString("N") + ".json");
             foreach (string name in new[] { "AgentBridge.cjs", "BridgeState.cjs" })
             using (Stream resource = typeof(LiveBridge).Assembly.GetManifestResourceStream(name))

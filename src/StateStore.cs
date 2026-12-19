@@ -39,6 +39,8 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string RosterNotice;
         [DataMember(EmitDefaultValue = false)] public DateTime? ArchivedAt;
         [DataMember(EmitDefaultValue = false)] public List<CollaborationExchange> Exchanges;
+        [DataMember(EmitDefaultValue = false)] public int DelegationLimit;
+        [DataMember(EmitDefaultValue = false)] public AgentKind Lead;
     }
 
     [DataContract]
@@ -55,6 +57,8 @@ namespace CollaborationChatPreview
         [DataMember] public string Id;
         [DataMember] public string Text;
         [DataMember(EmitDefaultValue = false)] public string Target;
+        [DataMember(EmitDefaultValue = false)] public string Group;
+        [DataMember(EmitDefaultValue = false)] public string[] Recipients;
     }
 
     [DataContract]
@@ -72,6 +76,8 @@ namespace CollaborationChatPreview
             set { provider = AgentCatalog.Provider(value); SeparatePeer = provider != value; }
         }
         [DataMember] public bool IsMain;
+        [DataMember(EmitDefaultValue = false)] public bool Hub;
+        [DataMember(EmitDefaultValue = false)] public List<ChildActivity> Children;
         [DataMember] public bool IsClosed;
         [DataMember(EmitDefaultValue = false)] public PanePlacement Placement;
         [DataMember(EmitDefaultValue = false)] public double Width;
@@ -93,6 +99,7 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string Speaker;
         [DataMember(EmitDefaultValue = false)] public bool IsFinalReply;
         [DataMember(EmitDefaultValue = false)] public bool Acknowledged;
+        [DataMember(EmitDefaultValue = false)] public AgentKind Author;
     }
 
     [DataContract]
@@ -102,6 +109,8 @@ namespace CollaborationChatPreview
         [DataMember] public AgentKind Target;
         [DataMember(EmitDefaultValue = false)] public AgentKind Source;
         [DataMember] public string Status;
+        [DataMember(EmitDefaultValue = false)] public string Delivery;
+        [DataMember(EmitDefaultValue = false)] public DateTime? FinishedAt;
     }
 
     internal sealed class StateStore
@@ -112,16 +121,25 @@ namespace CollaborationChatPreview
 
         public StateStore(string directory) : this(directory, null) { }
 
-        public StateStore(string directory, string previousDirectory)
+        public StateStore(string directory, string previousDirectory) : this(directory, previousDirectory, false) { }
+
+        private readonly bool separate;
+        public StateStore(string directory, string previousDirectory, bool separate)
         {
             this.directory = directory;
-            statePath = Path.Combine(directory, "history.json");
+            this.separate = separate;
+            statePath = Path.Combine(directory, separate ? "history-1.2.json" : "history.json");
             if (previousDirectory != null) previousPath = Path.Combine(previousDirectory, "history.json");
         }
 
         public ChatState Load()
         {
             ChatState original = Read(statePath) ?? Read(statePath + ".bak");
+            if (original == null && separate && !File.Exists(statePath)) {
+                string legacy = Path.Combine(directory, "history.json");
+                original = Read(legacy) ?? Read(legacy + ".bak");
+                if (original != null) original.ActiveConversationId = string.Empty;
+            }
             ChatState current = original ?? new ChatState();
             if (previousPath != null && !current.ImportedPreviewHistory)
             {
@@ -139,6 +157,7 @@ namespace CollaborationChatPreview
                 }
             }
             foreach (Conversation conversation in current.Conversations) MergeDuplicatePanes(conversation);
+            if (separate && !File.Exists(statePath)) current.ActiveConversationId = string.Empty;
             return current;
         }
 

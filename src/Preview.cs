@@ -36,7 +36,7 @@ namespace CollaborationChatPreview
                 AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
                 string localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 var store = new StateStore(Path.Combine(localData, "CollaborationChatPreview"),
-                    Path.Combine(localData, "CollaborationChatPreviewV2"));
+                    Path.Combine(localData, "CollaborationChatPreviewV2"), true);
                 new Application().Run(new ChatWindow(store));
             }
         }
@@ -74,7 +74,7 @@ namespace CollaborationChatPreview
             EmbeddedLibraries.Initialize();
             this.store = store;
             state = store.Load();
-            Title = "RelayPane 1.1";
+            Title = "RelayPane 1.2";
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
             FontSize = 13;
             MinWidth = 440;
@@ -117,6 +117,7 @@ namespace CollaborationChatPreview
 
             Closing += (sender,args) => { if (workspace != null && workspace.Panes != null && state.Conversations.Contains(workspace)) Persist(); };
             InitializeLive();
+            Element<Button>("QuestionBanner").Background = new SolidColorBrush(Color.FromRgb(154,85,38));
             InitializeLaunchers();
             ApplyTheme();
             var initial = state.ActiveConversationId == null
@@ -147,12 +148,14 @@ namespace CollaborationChatPreview
             if (pendingAgentSettings.Count != 0) { SetStatus("正在读取或更改 Agent 设置，请稍等。"); return; }
             if (workspace != null && bridge.IsRunning) BridgeNotify(new { type = "closeWorkspace", workspace = workspace.Id });
             EndCanvasGesture();
+            ClearSatellites();
+            ClearQuestions();
             foreach (PaneView pane in views.Values) stage.Children.Remove(pane.Container);
             views.Clear();
             workspace = saved ?? new Conversation { Id = Guid.NewGuid().ToString("N"), Title = "新对话", SeparateDirectories = true, UpdatedAt = DateTime.UtcNow };
             if (workspace.Panes == null || workspace.Panes.Count == 0)
             {
-                var main = new ChatPane { IsMain = true, Messages = workspace.Messages ?? new List<ChatMessage>() };
+                var main = new ChatPane { IsMain = true, Hub = saved == null, Messages = workspace.Messages ?? new List<ChatMessage>() };
                 workspace.Panes = new List<ChatPane> { main };
                 workspace.Messages = null;
             }
@@ -193,14 +196,15 @@ namespace CollaborationChatPreview
             }
             foreach (var entry in views)
                 entry.Value.Container.Visibility = entry.Key.IsClosed ? Visibility.Collapsed : Visibility.Visible;
-            bool mainSelected = MainPane.Agent != AgentKind.None;
+            bool mainSelected = MainPane.Hub || MainPane.Agent != AgentKind.None;
             addButton.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
             addButton.IsEnabled = mainSelected && visiblePanes.Count < PaneLimit && connectionRun == null;
-            addButton.ToolTip = visiblePanes.Count >= PaneLimit ? "所有支持的子 Agent 均已打开" : "添加一个 Agent 聊天框";
+            addButton.ToolTip = visiblePanes.Count >= PaneLimit ? "所有支持的 Agent 均已打开" : "添加一个 Agent 聊天框";
             paneCount.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
-            paneCount.Text = visiblePanes.Count(pane => !pane.IsMain) + " / " + Agents.Length + " 个子 Agent";
+            paneCount.Text = visiblePanes.Count(pane => !pane.IsMain) + " / " + Agents.Length + " 位 Agent";
             foreach (ChatPane pane in visiblePanes)
                 if (pane.Agent != AgentKind.None) UpdateActivity(pane.Agent);
+            RefreshHub();
             LayoutPanes();
             SyncVisibleAgents();
             UpdateConnectButton();
@@ -209,7 +213,8 @@ namespace CollaborationChatPreview
         private PaneView CreatePane(ChatPane data)
         {
             var pane = new PaneView(data, SendLive, StopLive, Persist);
-            if (data.IsMain)
+            if (data.Hub) SetupHub(pane);
+            else if (data.IsMain)
                 foreach (AgentKind agent in Agents)
                 {
                     var choice = new Button
@@ -278,7 +283,7 @@ namespace CollaborationChatPreview
             if (!addButton.IsEnabled) return;
             var menu = CreateMenu(addButton);
             menu.Width = 272;
-            menu.Tag = SurfaceMenus.Heading("添加 Agent", string.Format("已打开 {0} / {1} 个子 Agent", visiblePanes.Count - 1, Agents.Length));
+            menu.Tag = SurfaceMenus.Heading("添加 Agent", string.Format("已打开 {0} / {1} 位 Agent", visiblePanes.Count - 1, Agents.Length));
             foreach (AgentKind agent in Agents)
             {
                 ChatPane existing = workspace.Panes.FirstOrDefault(pane => !pane.IsMain && AgentCatalog.Provider(pane.Agent) == agent);
@@ -294,6 +299,7 @@ namespace CollaborationChatPreview
 
         private void AddAgent(AgentKind agent)
         {
+            if (MainPane.Hub) { if (Agents.Contains(agent) && connectionRun == null) { OpenPeers(new[] {agent}, false); SelectPane(FindPane(agent).Data); } return; }
             if (MainPane.Agent == AgentKind.None || visiblePanes.Count >= PaneLimit || connectionRun != null || !Agents.Contains(agent)) return;
             ChatPane pane = workspace.Panes.FirstOrDefault(item => !item.IsMain && AgentCatalog.Provider(item.Agent) == agent);
             if (agent == MainPane.Agent) agent = AgentCatalog.Peer(agent);
@@ -314,9 +320,14 @@ namespace CollaborationChatPreview
             if (pane.IsMain) return;
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
             if (pendingAgentSettings.ContainsKey(pane.Agent)) { SetStatus("正在更改这个 Agent 的设置，请稍等。"); return; }
-            if (liveTurns.ContainsKey(pane.Agent) || pendingFollowups.Contains(pane.Agent)) StopLive(FindPane(pane.Agent));
+            if (liveTurns.ContainsKey(pane.Agent) || pendingFollowups.Contains(pane.Agent)) {
+                SetStatus("该成员还有任务。请先停止该面板或等待结束，再关闭。"); return;
+            }
             pane.IsClosed = true;
-            RecordRosterChange(pane.Agent, false);
+            if (MainPane.Hub) {
+                if (workspace.Lead == pane.Agent) workspace.Lead = workspace.Panes.Where(p => !p.IsClosed && !p.Hub).Select(p => p.Agent).FirstOrDefault();
+                RememberWorkspace();
+            } else RecordRosterChange(pane.Agent, false);
             UpdatePanes();
             SelectPane(activePane == pane ? MainPane : activePane);
         }
@@ -336,7 +347,7 @@ namespace CollaborationChatPreview
         {
             PaneView pane;
             if (activePane == null || !views.TryGetValue(activePane, out pane)) return;
-            if (pane.Data.Agent == AgentKind.None) ((Button)pane.AgentChoices.Children[0]).Focus();
+            if (pane.Data.Agent == AgentKind.None && !pane.Data.Hub && pane.AgentChoices.Children.Count != 0) ((Button)pane.AgentChoices.Children[0]).Focus();
             else pane.Composer.Focus();
         }
 
@@ -374,7 +385,7 @@ namespace CollaborationChatPreview
         {
             if (pane.Data.IsMain && pane.Data.Messages.Count(message => message.FromUser) == 1)
             {
-                string text = pane.Data.Messages.First(message => message.FromUser).Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                string text = pane.Data.Messages.First(message => message.FromUser).Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "新对话";
                 var title = new StringInfo(text.Trim());
                 workspace.Title = title.LengthInTextElements > 28 ? title.SubstringByTextElements(0, 28) + "…" : title.String;
             }
@@ -383,7 +394,7 @@ namespace CollaborationChatPreview
 
         private void RememberWorkspace()
         {
-            if (MainPane.Agent != AgentKind.None)
+            if (MainPane.Agent != AgentKind.None || (MainPane.Hub && (workspace.Panes.Count > 1 || MainPane.Messages.Count != 0)))
             {
                 state.ActiveConversationId = workspace.Id;
                 workspace.UpdatedAt = DateTime.UtcNow;
@@ -469,7 +480,7 @@ namespace CollaborationChatPreview
                 SetStatus("请等当前请求或连接检测结束，再删除对话。");
                 return;
             }
-            if (SurfaceDialog.Confirm(this, "删除这条记录？", "只删除协作聊天中的历史记录。各 Agent 自己的原生会话会保留。", item.Title,
+            if (SurfaceDialog.Confirm(this, "删除这条记录？", "从对话列表中移除这条记录。原生会话、本地任务账本和历史备份可能仍保留消息内容。", item.Title,
                 "删除记录", "取消")) DeleteHistory(item);
         }
 
@@ -493,8 +504,22 @@ namespace CollaborationChatPreview
             if (IsLoaded) FocusActivePane();
         }
 
+        private DispatcherTimer saveTimer;
+
+        // Coalesce non-critical receipts. Outbox, binding and result acknowledgements
+        // still use synchronous atomic saves before the bridge may proceed.
+        private void ScheduleHistorySave()
+        {
+            if (saveTimer == null) {
+                saveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval=TimeSpan.FromMilliseconds(350) };
+                saveTimer.Tick += (s,e) => { saveTimer.Stop(); if (!shuttingDown) Persist(); };
+            }
+            if (!saveTimer.IsEnabled) saveTimer.Start();
+        }
+
         private bool Persist()
         {
+            if (saveTimer != null) saveTimer.Stop();
             try
             {
                 store.Save(state);
@@ -561,36 +586,36 @@ namespace CollaborationChatPreview
         {
             object windowsLightMode = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
             darkTheme = state.Theme == ThemeChoice.Dark || (state.Theme == ThemeChoice.System && 0.Equals(windowsLightMode));
-            SetBrush("StageBrush", "#F1F4F3", "#111313");
-            SetBrush("PanelBrush", "#FFFFFF", "#1B1B1B");
-            SetBrush("LineBrush", "#D9E2DF", "#343937");
-            SetBrush("MainOutlineBrush", "#86AFA0", "#557166");
-            SetBrush("MainHeaderBrush", "#F2F8F6", "#222725");
-            SetBrush("TextBrush", "#1E2B29", "#F0F2EF");
-            SetBrush("MutedBrush", "#51645F", "#B5C2BC");
-            SetBrush("HoverBrush", "#E6EFEB", "#303A36");
-            SetBrush("InputBrush", "#F5F8F7", "#232725");
-            SetBrush("BubbleBrush", "#DFEFE8", "#2E3B34");
-            SetBrush("FinalReplyBrush", "#EBF7F0", "#192A22");
-            SetBrush("FinalReplyBorderBrush", "#68AA8A", "#75B79A");
-            SetBrush("FinalReplyTextBrush", "#1D342A", "#F4FFF8");
-            SetBrush("FinalReplyButtonBrush", "#D7ECDF", "#2C4738");
-            SetBrush("AccentBrush", "#216A58", "#3D6556");
-            SetBrush("AccentHoverBrush", "#195546", "#477762");
-            SetBrush("HintBrush", "#14216A58", "#3066A289");
+            SetBrush("StageBrush", "#F1F3F8", "#12151B");
+            SetBrush("PanelBrush", "#FFFFFF", "#1B1E25");
+            SetBrush("LineBrush", "#DCE1EB", "#333946");
+            SetBrush("MainOutlineBrush", "#859CC9", "#63799E");
+            SetBrush("MainHeaderBrush", "#F2F5FC", "#232935");
+            SetBrush("TextBrush", "#202633", "#EEF1F8");
+            SetBrush("MutedBrush", "#56617A", "#ABB6CB");
+            SetBrush("HoverBrush", "#E9EEF8", "#303744");
+            SetBrush("InputBrush", "#F5F7FC", "#232832");
+            SetBrush("BubbleBrush", "#E4EBFA", "#2A354B");
+            SetBrush("FinalReplyBrush", "#EFF4FE", "#232F43");
+            SetBrush("FinalReplyBorderBrush", "#7A98CC", "#7396D8");
+            SetBrush("FinalReplyTextBrush", "#1E3052", "#F2F6FF");
+            SetBrush("FinalReplyButtonBrush", "#DAE6FE", "#364664");
+            SetBrush("AccentBrush", "#415DAD", "#465FA2");
+            SetBrush("AccentHoverBrush", "#314E93", "#5874BD");
+            SetBrush("HintBrush", "#143A5690", "#305579CC");
             SetBrush("ScrimBrush", "#3919263C", "#850C0C0C");
-            SetBrush("CompleteBrush", "#1B6F50", "#9DD9B7");
-            SetBrush("TransferBrush", "#246B5B", "#9BD0BC");
+            SetBrush("CompleteBrush", "#34598D", "#A2C4FF");
+            SetBrush("TransferBrush", "#365B99", "#A6C7FF");
             SetBrush("AttentionBrush", "#935724", "#FFD3AE");
-            SetBrush("ScrollThumbBrush", "#BCC9DD", "#56514C");
-            SetBrush("MarkdownLinkBrush", "#2956BD", "#E0C599");
-            SetBrush("MarkdownCodeBrush", "#E8EEF8", "#171717");
-            SetBrush("MarkdownHeaderBrush", "#EAF0F8", "#2D2A27");
-            SetBrush("MarkdownRuleBrush", "#C9D8EC", "#494440");
-            SetBrush("SelectionBrush", "#A8BCE9", "#A58F72");
-            SetBrush("MenuBrush", "#FFFFFF", "#212624");
-            SetBrush("MenuLineBrush", "#DBE4E0", "#3C4843");
-            SetBrush("MenuHoverBrush", "#EAF3EF", "#2F3D37");
+            SetBrush("ScrollThumbBrush", "#BCC9DD", "#515B70");
+            SetBrush("MarkdownLinkBrush", "#2956BD", "#9ABEF7");
+            SetBrush("MarkdownCodeBrush", "#E8EEF8", "#151820");
+            SetBrush("MarkdownHeaderBrush", "#EAF0F8", "#2A3040");
+            SetBrush("MarkdownRuleBrush", "#C9D8EC", "#454F60");
+            SetBrush("SelectionBrush", "#A8BCE9", "#516FA2");
+            SetBrush("MenuBrush", "#FFFFFF", "#212631");
+            SetBrush("MenuLineBrush", "#DBE4E0", "#3C4555");
+            SetBrush("MenuHoverBrush", "#EAF3EF", "#303D54");
             connections.Theme(darkTheme);
             themeButton.Content = (state.Theme == ThemeChoice.System ? "跟随系统" : state.Theme == ThemeChoice.Light ? "浅色" : "深色") + " ▾";
             SetCaptionTheme();
@@ -626,6 +651,7 @@ namespace CollaborationChatPreview
             Place(connections, new Rect(new Point(), placement.Extent));
             connections.Reposition(placement.Bounds[MainPane], MainPane.Agent, placement.Bounds.Where(item => !item.Key.IsMain)
                 .ToDictionary(item => item.Key.Agent, item => item.Value));
+            PlaceSatellites();
             UpdateCamera();
         }
 
@@ -646,6 +672,7 @@ namespace CollaborationChatPreview
         private void ShowPaneMenu(PaneView pane)
         {
             var menu = CreateMenu(pane.Options);
+            if (pane.Data.Hub) { menu.Tag = SurfaceMenus.Heading("主对话", "独立讨论 · 由你做最终决定"); AddCollaborationMenu(menu); AddLeadMenu(menu); menu.IsOpen = true; return; }
             menu.Tag = SurfaceMenus.Heading(pane.Name, PaneDirectory(pane.Data));
             AddMenuItem(menu, "打开原生软件", () => OpenNativeAgent(AgentCatalog.Provider(pane.Data.Agent)));
             AddFilePolicyMenu(menu, pane.Data);
@@ -654,8 +681,12 @@ namespace CollaborationChatPreview
                 AddMenuItem(menu, "恢复自动尺寸", () => { pane.Data.Width = pane.Data.Height = 0; LayoutPanes(); RememberWorkspace(); });
             if (pane.Data.UncertainRuns != null && pane.Data.UncertainRuns.Count > 0)
             {
-                AddMenuItem(menu, "重新核对原生回合", RestorePending);
+                AddMenuItem(menu, "重新核对原生回合", () => {
+                    if (liveTurns.ContainsKey(pane.Data.Agent)) { SetStatus("请等当前回合结束后再核对。"); return; }
+                    RestorePending();
+                });
                 AddMenuItem(menu, "已核对旧回合，放行排队消息…", () => {
+                    if (liveTurns.ContainsKey(pane.Data.Agent)) { SetStatus("请等当前回合结束后再放行。"); return; }
                     if (!SurfaceDialog.Confirm(this, "原生回合已结束？", "请先在原生应用核对该面板的待确认回合。确认后会发送尚未提交的排队消息。", null, "确认并继续", "返回")) return;
                     try { bridge.Send(new { type = "resolveUnknown", workspace = BridgeSettings(), agent = pane.Data.Agent.ToString(), runs = pane.Data.UncertainRuns.ToArray() }); }
                     catch (Exception error) { if (!IsBridgeError(error)) throw; SetStatus(error.Message); }
@@ -663,11 +694,13 @@ namespace CollaborationChatPreview
             }
             if (pane.Data.IsMain)
             {
+                AddCollaborationMenu(menu);
                 if (CanChangeMainAgent())
                     AddMenuItem(menu, "更换主 Agent", () => Dispatcher.BeginInvoke(DispatcherPriority.Input, (Action)(() => ShowMainAgentMenu(pane.Options))));
             }
             else
             {
+                if (MainPane.Hub && workspace.Lead != pane.Data.Agent) AddMenuItem(menu, "设为项目负责人", () => SetLead(pane.Data.Agent));
                 var destinations = new Dictionary<PanePlacement, string>();
                 destinations.Add(PanePlacement.Left, "放到左侧");
                 destinations.Add(PanePlacement.Right, "放到右侧");

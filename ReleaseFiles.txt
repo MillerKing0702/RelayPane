@@ -7,6 +7,9 @@ Export-Source.ps1
 src/AgentBridge.cjs
 src/BridgeState.cjs
 tests/AgentBridge.test.cjs
+tests/Delivery.test.cjs
+tests/Discussion.test.cjs
+tests/Discussion.ps1
 tests/Stability.test.cjs
 tests/Restart.test.cjs
 tests/HistoryCompatibility.ps1
@@ -21,6 +24,8 @@ src/AssemblyInfo.cs
 Build.ps1
 src/ChatClipboard.cs
 src/ChatLive.cs
+src/Discussion.cs
+src/ChildActivity.cs
 src/CanvasNavigation.cs
 src/Connections.cs
 src/ConnectionRouter.cs
@@ -38,6 +43,7 @@ src/Preview.cs
 src/Preview.manifest
 src/Preview.xaml
 assets/RelayPane.ico
+assets/ChatGPT-White.ico
 assets/HandOpen.cur
 assets/HandClosed.cur
 scripts/RestoreMarkdown.ps1
@@ -50,4 +56,7 @@ docs/media/workspace-dark.png
 docs/media/workspace-1.1.png
 docs/media/workspace-1.1-overview.png
 docs/media/install-check.png
+docs/media/discussion-work.png
+docs/media/discussion-start.png
+docs/media/discussion-all.png
 scripts/Package-Windows.ps1

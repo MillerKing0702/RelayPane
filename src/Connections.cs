@@ -22,8 +22,7 @@ namespace CollaborationChatPreview
         private readonly Stopwatch clock=Stopwatch.StartNew();
         private readonly DispatcherTimer timer;
         private bool suspended;
-        private static readonly Color Idle=Color.FromRgb(76,99,110), Main=Color.FromRgb(106,222,204),
-            Peer=Color.FromRgb(186,160,244), Error=Color.FromRgb(248,155,128);
+        private static readonly Color Error=Color.FromRgb(248,155,128);
         private static readonly Pen Arrow=PenOf(Colors.WhiteSmoke,3.0);
 
         public Connections()
@@ -91,7 +90,7 @@ namespace CollaborationChatPreview
                 var key=Pair(a,b); List<Flow> group;
                 if(!groups.TryGetValue(key,out group))groups[key]=group=new List<Flow>();
                 string p=e.Value.Phase;
-                Color c=p=="failed" || p=="unknown" || p=="cancelled" || p=="interrupted"?Error:a==main || b==main?Main:Peer;
+                Color c=p=="failed" || p=="unknown" || p=="cancelled" || p=="interrupted"?Error:PaneView.Accent(p=="returning" || a==main ? b : a);
                 colors[key]=c;
                 if(Active(p))
                 {
@@ -108,7 +107,10 @@ namespace CollaborationChatPreview
                 if(route==null)continue;
                 bool active=e.Value.Count!=0;
                 Color color;
-                if(!colors.TryGetValue(e.Key,out color))color=Idle;
+                if(!colors.TryGetValue(e.Key,out color)) {
+                    var accent=PaneView.Accent(e.Key.Item1==main ? e.Key.Item2:e.Key.Item1);
+                    color=Color.FromArgb(136,accent.R,accent.G,accent.B);
+                }
                 if(active) {color=e.Value.Last().Color;dc.DrawGeometry(null,PenOf(Color.FromArgb(56,color.R,color.G,color.B),10),route);}
                 dc.DrawGeometry(null,PenOf(color,active?4:2.3),route);
                 Point p,q,dir;route.GetPointAtFractionLength(0,out p,out dir); route.GetPointAtFractionLength(1,out q,out dir);

@@ -28,6 +28,7 @@ $arguments = @(
     ("/resource:" + (Join-Path $PSScriptRoot 'assets/HandOpen.cur') + ',HandOpen.cur'),
     ("/resource:" + (Join-Path $PSScriptRoot 'assets/HandClosed.cur') + ',HandClosed.cur'),
     ("/resource:" + (Join-Path $PSScriptRoot 'assets/RelayPane.ico') + ',RelayPane.ico'),
+    ("/resource:" + (Join-Path $PSScriptRoot 'assets/ChatGPT-White.ico') + ',ChatGPT-White.ico'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Preview.xaml') + ',Preview.xaml'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Pane.xaml') + ',Pane.xaml'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/BridgeState.cjs') + ',BridgeState.cjs'),
@@ -42,6 +43,8 @@ $arguments = @(
     (Join-Path $PSScriptRoot 'src/Connections.cs')
     (Join-Path $PSScriptRoot 'src/ConnectionRouter.cs'),
     (Join-Path $PSScriptRoot 'src/ChatLive.cs'),
+    (Join-Path $PSScriptRoot 'src/Discussion.cs'),
+    (Join-Path $PSScriptRoot 'src/ChildActivity.cs'),
     (Join-Path $PSScriptRoot 'src/AgentSettings.cs'),
     (Join-Path $PSScriptRoot 'src/AgentCatalog.cs'),
     (Join-Path $PSScriptRoot 'src/AgentInventory.cs'),

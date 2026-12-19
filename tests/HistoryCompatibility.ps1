@@ -22,7 +22,14 @@ try {
         $panes[1].Outbox[0].Id -ne 'safe-id' -or $panes[1].DeliveredRuns[0] -ne 'run/done' -or !(Test-Path "$path.bak")) {
         throw 'History migration or round trip changed the fixture'
     }
-    'History round trip passed: old bindings, same-provider worker, queued input, result receipts, atomic backup.'
+    $before=(Get-FileHash -LiteralPath $path).Hash
+    $newStore=$type.GetConstructor(@([string],[string],[bool])).Invoke(@($stage,$null,$true))
+    $copy=$newStore.Load()
+    if($copy.ActiveConversationId -or $copy.Conversations.Count -ne 1){throw 'Migration should open a fresh composer'}
+    $copy.Conversations[0].Title='new copy'
+    $newStore.Save($copy)
+    if((Get-FileHash -LiteralPath $path).Hash -ne $before -or $newStore.Load().Conversations[0].Title -ne 'new copy'){throw 'History version isolation failed'}
+    'History round trip passed: old bindings, same-provider worker, queued input, result receipts, atomic backup and version isolation.'
 } finally {
     if (([IO.DirectoryInfo]$stage).Parent.FullName.TrimEnd('\') -eq $root) {
         Remove-Item -LiteralPath $stage -Recurse -Force

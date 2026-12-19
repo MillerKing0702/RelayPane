@@ -67,15 +67,34 @@ namespace CollaborationChatPreview
             AgentKind match = AgentKind.None;
             end = 0;
             foreach (Entry entry in All)
-                foreach (string name in new[] { entry.Name }.Concat(entry.Aliases))
+                foreach (string name in new[] { entry.Name, entry.Kind.ToString() }.Concat(entry.Aliases))
                 {
                     int length = name.Length + 1;
                     if (length <= end || text.Length < length || !text.StartsWith("@" + name, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (text.Length > length && !char.IsWhiteSpace(text[length])) continue;
+                    if (text.Length > length && !char.IsWhiteSpace(text[length]) && "@＠,，:：、;；。!?！？".IndexOf(text[length]) < 0 &&
+                        !(text[length] >= '\u4e00' && text[length] <= '\u9fff')) continue;
                     end = length;
                     match = entry.Kind;
                 }
             return match;
+        }
+
+        public static List<AgentKind> Recipients(string input, out string body)
+        {
+            var result = new List<AgentKind>();
+            body = input;
+            int pos = 0;
+            while (pos < input.Length && char.IsWhiteSpace(input[pos])) pos++;
+            while (pos < input.Length && (input[pos] == '@' || input[pos] == '＠')) {
+                int end;
+                AgentKind kind = MentionedAgent("@" + input.Substring(pos+1), out end);
+                if (kind == AgentKind.None) throw new ArgumentException("没有识别这个 @ 名称，请从名单选择。没有发送消息。");
+                if (!result.Contains(kind)) result.Add(kind);
+                pos += end;
+                while (pos < input.Length && (char.IsWhiteSpace(input[pos]) || ",，:：、;；。".IndexOf(input[pos]) >= 0)) pos++;
+            }
+            if (result.Count != 0) body = input.Substring(pos);
+            return result;
         }
     }
 }
