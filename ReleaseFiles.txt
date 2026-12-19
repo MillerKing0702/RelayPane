@@ -5,7 +5,14 @@ LICENSE
 ReleaseFiles.txt
 Export-Source.ps1
 src/AgentBridge.cjs
+src/BridgeState.cjs
 tests/AgentBridge.test.cjs
+tests/Stability.test.cjs
+tests/Restart.test.cjs
+tests/HistoryCompatibility.ps1
+tests/PaneLayout.ps1
+tests/FilePolicy.test.cjs
+tests/NativeFeed.test.cjs
 src/AgentCatalog.cs
 src/AgentInventory.cs
 src/AgentLauncher.cs
@@ -14,7 +21,9 @@ src/AssemblyInfo.cs
 Build.ps1
 src/ChatClipboard.cs
 src/ChatLive.cs
+src/CanvasNavigation.cs
 src/Connections.cs
+src/ConnectionRouter.cs
 src/EmbeddedLibraries.cs
 src/LaunchPathEditor.cs
 src/LiveBridge.cs
@@ -24,10 +33,13 @@ src/MessageBubble.cs
 src/NativeAgentPrograms.cs
 src/Pane.xaml
 src/PaneView.cs
+src/NativePresentation.cs
 src/Preview.cs
 src/Preview.manifest
 src/Preview.xaml
 assets/RelayPane.ico
+assets/HandOpen.cur
+assets/HandClosed.cur
 scripts/RestoreMarkdown.ps1
 src/StateStore.cs
 src/SurfaceDialog.cs
@@ -35,5 +47,7 @@ src/SurfaceMenus.cs
 src/WorkspaceLayout.cs
 docs/media/workspace-demo.gif
 docs/media/workspace-dark.png
+docs/media/workspace-1.1.png
+docs/media/workspace-1.1-overview.png
 docs/media/install-check.png
 scripts/Package-Windows.ps1

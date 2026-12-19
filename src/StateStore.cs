@@ -8,7 +8,8 @@ using System.Runtime.Serialization.Json;
 namespace CollaborationChatPreview
 {
     internal enum ThemeChoice { System, Light, Dark }
-    internal enum AgentKind { None, Codex, Dsh, Antigravity, Hermes, ClaudeCode, GeminiCli, OpenCode, QwenCode }
+    internal enum AgentKind { None, Codex, Dsh, Antigravity, Hermes, ClaudeCode, GeminiCli, OpenCode, QwenCode,
+        PeerCodex, PeerDsh, PeerAntigravity, PeerHermes, PeerClaudeCode, PeerGeminiCli, PeerOpenCode, PeerQwenCode }
     internal enum PanePlacement { Auto, Left, Right, Top, Bottom }
 
     [DataContract]
@@ -30,6 +31,11 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public List<ChatMessage> Messages;
         [DataMember(EmitDefaultValue = false)] public List<ChatPane> Panes;
         [DataMember(EmitDefaultValue = false)] public string ProjectDirectory;
+        [DataMember(EmitDefaultValue = false)] public bool SeparateDirectories;
+        [DataMember(EmitDefaultValue = false)] public double CanvasZoom;
+        [DataMember(EmitDefaultValue = false)] public double CanvasX;
+        [DataMember(EmitDefaultValue = false)] public double CanvasY;
+        [DataMember(EmitDefaultValue = false)] public bool StopOnReconnect;
         [DataMember(EmitDefaultValue = false)] public string RosterNotice;
         [DataMember(EmitDefaultValue = false)] public DateTime? ArchivedAt;
         [DataMember(EmitDefaultValue = false)] public List<CollaborationExchange> Exchanges;
@@ -44,12 +50,33 @@ namespace CollaborationChatPreview
     }
 
     [DataContract]
+    internal sealed class PendingSubmission
+    {
+        [DataMember] public string Id;
+        [DataMember] public string Text;
+        [DataMember(EmitDefaultValue = false)] public string Target;
+    }
+
+    [DataContract]
     internal sealed class ChatPane
     {
-        [DataMember] public AgentKind Agent;
+        [DataMember(Name = "Agent")] private AgentKind provider;
+        [DataMember(EmitDefaultValue = false)] private bool SeparatePeer;
+        [DataMember(EmitDefaultValue = false)] public string Directory;
+        [DataMember(EmitDefaultValue = false)] public List<string> DeliveredRuns;
+        [DataMember(EmitDefaultValue = false)] public List<string> UncertainRuns;
+        [DataMember(EmitDefaultValue = false)] public List<PendingSubmission> Outbox;
+        public AgentKind Agent
+        {
+            get { return SeparatePeer ? AgentCatalog.Peer(provider) : provider; }
+            set { provider = AgentCatalog.Provider(value); SeparatePeer = provider != value; }
+        }
         [DataMember] public bool IsMain;
         [DataMember] public bool IsClosed;
         [DataMember(EmitDefaultValue = false)] public PanePlacement Placement;
+        [DataMember(EmitDefaultValue = false)] public double Width;
+        [DataMember(EmitDefaultValue = false)] public double Height;
+        [DataMember(EmitDefaultValue = false)] public string FilePolicy;
         [DataMember(EmitDefaultValue = false)] public string SessionId;
         [DataMember(EmitDefaultValue = false)] public Dictionary<string, string> Preferences;
         [DataMember(EmitDefaultValue = false)] public string SettingsCaption;
@@ -62,6 +89,7 @@ namespace CollaborationChatPreview
         [DataMember] public bool FromUser;
         [DataMember] public string Text;
         [DataMember] public DateTime CreatedAt;
+        [DataMember(EmitDefaultValue = false)] public bool NativeActivity;
         [DataMember(EmitDefaultValue = false)] public string Speaker;
         [DataMember(EmitDefaultValue = false)] public bool IsFinalReply;
         [DataMember(EmitDefaultValue = false)] public bool Acknowledged;
@@ -72,6 +100,7 @@ namespace CollaborationChatPreview
     {
         [DataMember] public string Id;
         [DataMember] public AgentKind Target;
+        [DataMember(EmitDefaultValue = false)] public AgentKind Source;
         [DataMember] public string Status;
     }
 

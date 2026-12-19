@@ -7,6 +7,8 @@
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
+        <Border x:Name="ProviderStripe" Panel.ZIndex="1" Grid.RowSpan="3" HorizontalAlignment="Left" Width="3"
+                Margin="0,12,0,12" CornerRadius="1.5" IsHitTestVisible="False"/>
         <Border x:Name="PaneHeader" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource LineBrush}" CornerRadius="12,12,0,0">
             <Grid Margin="12,0,8,0">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
@@ -21,7 +23,13 @@
                     </StackPanel>
                 </Border>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock x:Name="Activity" Visibility="Collapsed" FontSize="10" Margin="3,0,4,0" VerticalAlignment="Center" />
+                    <Border x:Name="ActivityBadge" Visibility="Collapsed" VerticalAlignment="Center" CornerRadius="8" Padding="6,2" Margin="3,0,3,0"
+                            Background="{DynamicResource InputBrush}" BorderThickness="1">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse x:Name="ActivityLight" Width="7" Height="7" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="Activity" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
                     <Button x:Name="PaneOptions" Style="{DynamicResource QuietButton}" Content="⋯" FontSize="17" MinWidth="30" Padding="5,0"
                             AutomationProperties.Name="聊天框菜单" ToolTip="移动或关闭聊天框" VerticalAlignment="Center" />
                 </StackPanel>
@@ -64,5 +72,12 @@
                 </Button>
             </Grid>
         </Border>
+        <Thumb x:Name="PaneResize" Grid.RowSpan="3" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+               Width="20" Height="20" Cursor="SizeNWSE" ToolTip="拖动调整宽度和高度" AutomationProperties.Name="调整聊天框大小">
+            <Thumb.Template><ControlTemplate TargetType="Thumb">
+                <Grid Background="Transparent"><Path Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.8"
+                    StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M 5,14 L 14,5 M 10,14 L 14,10"/></Grid>
+            </ControlTemplate></Thumb.Template>
+        </Thumb>
     </Grid>
 </Border>

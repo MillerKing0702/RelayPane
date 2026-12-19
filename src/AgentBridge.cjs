@@ -1,6 +1,7 @@
 'use strict';
 
 const { spawn, execFileSync } = require('node:child_process');
+const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
 const { randomBytes, timingSafeEqual } = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -19,18 +20,45 @@ const LABEL = { Codex: 'Codex', Dsh: 'DSH', Antigravity: 'Antigravity', Hermes: 
     ClaudeCode: 'Claude Code', GeminiCli: 'Gemini CLI', OpenCode: 'OpenCode', QwenCode: 'Qwen Code' };
 const ALIASES = { Codex: ['GPT'], Dsh: ['DeepSeek', 'DeepSeek Harness'], Antigravity: ['Gemini'],
     ClaudeCode: ['Claude'], GeminiCli: ['GeminiCLI'], QwenCode: ['Qwen'] };
-const AGENT_NAMES = AGENTS.flatMap(agent => [LABEL[agent], ...(ALIASES[agent] || [])]);
+const AGENT_NAMES = AGENTS.flatMap(agent => [agent, 'Peer' + agent, LABEL[agent], LABEL[agent] + '（辅助）', ...(ALIASES[agent] || [])]);
 const ALIAS_GUIDE = 'Workspace collaboration names: ' + AGENTS.filter(agent => ALIASES[agent])
     .map(agent => `${ALIASES[agent].join(' / ')} → ${LABEL[agent]}`).join(', ') + '.';
-const OPEN_TIMEOUT = 45000;
-const TURN_TIMEOUT = 20 * 60 * 1000;
+const { TaskStore, limits, key, logEvent } = require('./BridgeState.cjs');
+const policy = limits();
+const OPEN_TIMEOUT = policy.rpc;
+const TURN_TIMEOUT = policy.turn;
+const provider = agent => agent.startsWith('Peer') ? agent.slice(4) : agent;
+for (const agent of AGENTS) LABEL['Peer' + agent] = LABEL[agent] + '（辅助）';
+const transient = error => error?.transport === true;
+const connectionError = error => Object.assign(error instanceof Error ? error : new Error(String(error)), { transport: true });
+const clockTimer = (fn, ms) => ms ? setTimeout(fn, ms) : undefined;
 const FILE_HANDOFF = 'For file work, send the absolute path, the requested action, and only the necessary pointers (for example section or line numbers). Use a path the recipient can resolve, such as a mounted path for Hermes on WSL. Read the file locally if needed. Do not paste or retype an entire article, document, or source file into a peer request or reply. Return concise findings and the output path. If the peer cannot access the file, report the blocker and ask for a shared path.';
 const safeError = error => String(error?.message || error || '未知错误').replace(/\u0000/g, '').replace(/\b(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{10,}|eyJ[^\s"']{25,})/gi, '[已隐藏]').slice(0, 900);
 const parseLine = line => JSON.parse(line.replace(/^\ufeff/, ''));
 const EFFORT_NAMES = { off: '关闭', none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高' };
 const MODE_NAMES = { default: '默认', plan: '计划', 'accept-edits': '接受编辑', auto: '自动' };
-const ACCESS_NAMES = { ':read-only': '只读', ':workspace': '工作区', ':danger-full-access': '完全访问' };
-const SETTING_NAMES = { model: '模型', effort: '思考强度', mode: '模式', access: '文件访问', approval: '审批' };
+function inTemporaryDirectory(directory) {
+    const relative = path.relative(require('node:os').tmpdir(), directory);
+    return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+const SETTING_NAMES = { model: '模型', effort: '思考强度', mode: '模式' };
+
+function panePolicy(agent, value) {
+    const name = provider(agent);
+    const available = name === 'Codex' ? ['read-only', 'workspace-write', 'full'] :
+        name === 'Hermes' ? ['choose', 'ask', 'deny', 'full'] : ['read-only', 'workspace-write', 'ask', 'deny', 'full'];
+    if (value == null) return available[0];
+    if (!available.includes(value)) throw new Error('该面板的文件权限设置无效，请重新选择。');
+    return value;
+}
+
+function codexSecurity(policy, directory) {
+    if (policy === 'workspace-write') return { approvalPolicy: 'never', sandboxPolicy: {
+        type: 'workspaceWrite', writableRoots: [directory], excludeSlashTmp: true, excludeTmpdirEnvVar: true, networkAccess: false } };
+    if (policy === 'full') return { approvalPolicy: 'on-request', sandboxPolicy: { type: 'dangerFullAccess' } };
+    return { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } };
+}
 
 function settingField(id, current, choices, native = id) {
     return { id, label: SETTING_NAMES[id], current, choices, native };
@@ -47,7 +75,13 @@ function resolveAgent(name) {
     return AGENTS.find(agent => [LABEL[agent], ...(ALIASES[agent] || [])].some(label => label.toLowerCase() === key));
 }
 
-function roleInstructions(agent, main) {
+function roleInstructions(agent, main, collaboration) {
+    if (collaboration) {
+        const role = agent === main
+            ? 'You are the user-facing chat coordinator. Converse, clarify, route substantive research, file edits, shell, experiments and other execution to the selected worker panes, and summarize their actual results. If none is open, ask the user to add a worker. Coordinate by default. You may read source material and save your own conclusions when requested and permitted by this pane.'
+            : 'You are a worker. Execute your assigned scope. You can send additional information or request help from other open peers using send_to_agent. Avoid circular requests or acknowledgement-only replies.';
+        return [role, 'Your identity is ' + LABEL[agent] + '. Use list_agents for exact pane IDs and directories. A same-provider worker has its own ID and session. send_to_agent is asynchronous and appends to the recipient; pass the same requestKey on retries. A result is delivered back automatically. Do not poll repeatedly or submit the same request again. Use ask_agent only for short synchronous consultations. Updates and replies carry their sender. Respect the user’s workflow and API restrictions.', FILE_HANDOFF, ALIAS_GUIDE].join('\n');
+    }
     const aliases = ALIAS_GUIDE + ' Each pane uses its own configured model. Hermes is a separate agent even when its model is DeepSeek.';
     if (agent === main) return [
         `You are ${LABEL[agent]}, the main agent in this Collaboration Chat workspace. Own the task and give the user the final response.`,
@@ -70,16 +104,22 @@ function roleInstructions(agent, main) {
 }
 
 class RpcPeer {
-    constructor(command, args, options, events, handleRequest, onExit) {
+    constructor(command, args, options, events, handleRequest, onExit, diagnostic = () => {}) {
         this.nextId = 1;
+        this.diagnostic = diagnostic;
         this.pending = new Map();
         this.child = spawn(command, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-        this.child.stderr.on('data', () => {});
-        this.child.stdin.on('error', () => {});
+        this.child.stderr.on('data', chunk => diagnostic('stderr', chunk));
         const input = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity });
         input.on('line', raw => {
+            if (this.closed || this.closing) return;
             let msg;
-            try { msg = parseLine(raw); } catch { return; }
+            try { msg = parseLine(raw); }
+            catch {
+                diagnostic('invalid-stdout', { code: 'INVALID_JSON' });
+                if (/^\s*[{\[]/.test(raw)) this.fail(new Error('原生管道返回了不完整的 JSON。'));
+                return;
+            }
             if (!msg || typeof msg !== 'object') return;
             if (msg.method && msg.id != null) {
                 Promise.resolve().then(() => handleRequest(msg.method, msg.params || {})).then(result => {
@@ -90,32 +130,50 @@ class RpcPeer {
             } else if (this.pending.has(msg.id)) {
                 const promise = this.pending.get(msg.id);
                 this.pending.delete(msg.id);
-                if (msg.error) promise.reject(Object.assign(new Error(safeError(msg.error)), { remote: true }));
+                if (msg.error) {
+                    const error = Object.assign(new Error(safeError(msg.error)), { remote: true, code: msg.error.code });
+                    if (/ECONNRESET|ETIMEDOUT|socket hang up|connection (?:lost|reset)|network (?:error|unreachable)|stream disconnected/i.test(error.message)) error.transport = true;
+                    promise.reject(error);
+                }
                 else promise.resolve(msg.result);
             }
         });
         const finish = error => {
             if (this.closed) return;
             this.closed = true;
+            error = connectionError(error);
+            diagnostic('disconnect', error);
             for (const promise of this.pending.values()) promise.reject(error);
             this.pending.clear();
             onExit(error);
         };
+        this.fail = finish;
+        this.child.stdin.once('error', finish);
+        this.child.stdout.once('error', finish);
+        this.child.stdout.once('end', () => finish(new Error('Agent 输出管道已结束。')));
+        this.child.stdout.once('close', () => finish(new Error('Agent 输出管道已关闭。')));
         this.child.once('error', finish);
-        this.child.once('exit', (code, signal) => finish(new Error(`Agent 进程已退出 (${code ?? signal})`)));
+        this.child.once('exit', (code, signal) => diagnostic('exit', { code: code ?? signal }));
+        this.child.once('close', (code, signal) => finish(new Error(`Agent 进程已退出 (${code ?? signal})`)));
     }
 
     send(packet) {
-        if (!this.closed && !this.closing && this.child.stdin.writable) this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...packet }) + '\n');
+        if (this.closed || this.closing || !this.child.stdin.writable) {
+            const error = connectionError(new Error('Agent 输入管道不可写。'));
+            this.fail(error);
+            throw error;
+        }
+        this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...packet }) + '\n', error => { if (error) this.fail(error); });
     }
 
     call(method, params, timeout = OPEN_TIMEOUT) {
-        if (this.closed || this.closing) return Promise.reject(new Error('Agent 连接已关闭。'));
+        if (this.closed || this.closing) return Promise.reject(connectionError(new Error('Agent 连接已关闭。')));
         const id = this.nextId++;
         return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
+            const timer = clockTimer(() => {
                 this.pending.delete(id);
-                reject(new Error(`${method} 超时。`));
+                this.diagnostic('rpc-timeout', { method, code: 'TIMEOUT' });
+                reject(connectionError(new Error(`${method} 超时。`)));
             }, timeout);
             this.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); } });
             this.send({ id, method, params });
@@ -125,7 +183,7 @@ class RpcPeer {
     notify(method, params) { this.send({ method, params }); }
 
     close() {
-        if (!this.closed && !this.closing) {
+        if (!this.closing) {
             this.closing = true;
             this.child.stdin.end();
             const child = this.child;
@@ -184,7 +242,7 @@ function findHermes(env) {
     if (!wsl) throw notInstalled('找不到 WSL，请先按 Hermes 的官方教程安装。');
     if (detectedHermes) return detectedHermes;
     const run = args => {
-        const output = execFileSync(wsl, args, { windowsHide: true, timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] });
+        const output = execFileSync(wsl, args, { windowsHide: true, timeout: policy.probe, stdio: ['ignore', 'pipe', 'ignore'] });
         return output.toString(output.includes(0) ? 'utf16le' : 'utf8').replace(/^\ufeff/, '').trim();
     };
     let choices = [env.COLLAB_HERMES_DISTRO].filter(Boolean);
@@ -223,7 +281,7 @@ function codexPath(env) {
         + 'Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | ForEach-Object { $_.InstallLocation }';
     try {
         const locations = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', locatePackage], {
-            encoding: 'utf8', windowsHide: true, timeout: 8000, stdio: ['ignore', 'pipe', 'ignore']
+            encoding: 'utf8', windowsHide: true, timeout: policy.probe, stdio: ['ignore', 'pipe', 'ignore']
         });
         for (const directory of locations.split(/\r?\n/).map(line => line.replace(/^\ufeff/, '').trim())) {
             if (!path.isAbsolute(directory)) continue;
@@ -242,6 +300,24 @@ function windowsToWsl(file, distribution) {
     throw new Error('Hermes 需要本机磁盘目录，或其 WSL 发行版中的目录。');
 }
 
+function supportsDshPolicy(entry, directory, env) {
+    // Read the composed ACP profile, including the user's overlays. Do not assume a
+    // shipped default is active. Unrecognized profiles use the external sandbox.
+    try {
+        const config = execFileSync(process.execPath, [entry, '--profile', 'acp', '--dump-config'], {
+            cwd: directory, env, windowsHide: true, timeout: policy.probe, encoding: 'utf8', stdio: ['ignore','pipe','ignore']
+        });
+        const rows = config.replace(/\r/g, '').split(/^- id: /m);
+        const rules = rows.filter(row => row.startsWith('sandbox-policy\n'));
+        if (rules.length !== 1) return false;
+        const lines = rules[0].trim().split('\n').map(line => line.trim());
+        return lines.includes("name: '@deepseek-ai/dsh-sandbox-policy'") &&
+            !lines.some(line => line.startsWith('disabled:')) &&
+            lines.includes("mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'") &&
+            lines.includes('workspaceRoot: !!js process.cwd()');
+    } catch { return false; }
+}
+
 function recipe(agent, workspace, mcp) {
     const env = { ...process.env };
     const directory = workspace.directory;
@@ -254,13 +330,23 @@ function recipe(agent, workspace, mcp) {
         if (mcp) args.push('-c', `mcp_servers.local_collaboration.command=${JSON.stringify(mcp.command)}`,
             '-c', `mcp_servers.local_collaboration.args=${JSON.stringify(mcp.args)}`,
             '-c', 'mcp_servers.local_collaboration.default_tools_approval_mode="approve"',
-            '-c', 'mcp_servers.local_collaboration.tool_timeout_sec=1200');
+            '-c', 'mcp_servers.local_collaboration.tool_timeout_sec=' + policy.toolSeconds);
         return { protocol: 'codex', command, args, cwd: directory, env };
     }
     if (agent === 'Dsh') {
         const entry = env.COLLAB_DSH || path.join(app, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
         if (!isFile(entry)) throw notInstalled('找不到 DeepSeek Harness CLI 的 ACP 入口。');
-        return { protocol: 'acp', command: process.execPath, args: [entry, '--profile', 'acp'], cwd: directory, env };
+        const spec = { protocol: 'acp', command: process.execPath, args: [entry, '--profile', 'acp'], cwd: directory, env };
+        // The packaged DSH launcher provides its own filesystem policy. Its private state and
+        // installed modules must remain accessible to the host, including on session resume.
+        if (!env.COLLAB_DSH && workspace.filePolicy) {
+            if (supportsDshPolicy(entry, directory, env)) {
+                const selected = { 'read-only':'read-only', 'workspace-write':'workspace-write', full:'danger-full-access' };
+                spec.nativeDshPolicy = selected[workspace.filePolicy] || (workspace.filePolicy === 'deny' ? 'read-only' : 'workspace-write');
+                spec.env.DSH_PERMISSION_MODE = spec.nativeDshPolicy;
+            }
+        }
+        return spec;
     }
     if (agent === 'Antigravity') {
         const command = installedPath('agy.exe', [env.COLLAB_AGY, path.join(local, 'agy', 'bin', 'agy.exe')]);
@@ -286,6 +372,24 @@ function recipe(agent, workspace, mcp) {
     throw new Error('不支持的 Agent。');
 }
 
+// WSL startup and Windows package discovery can block. Keep them off the live RPC event loop.
+function resolveLaunch(agent, workspace, mcp) {
+    return new Promise((resolve, reject) => {
+        const worker = new Worker(__filename, { workerData: { agent, directory: workspace.directory, chatOnly: workspace.chatOnly, filePolicy: workspace.filePolicy, mcp } });
+        const timer = setTimeout(() => {
+            void worker.terminate();
+            reject(connectionError(new Error('查找原生程序超时。')));
+        }, policy.discovery);
+        worker.once('message', packet => {
+            clearTimeout(timer);
+            if (packet.error) reject(Object.assign(new Error(packet.error), { code: packet.code }));
+            else resolve({ ...packet.spec, env: { ...process.env, ...(packet.spec.nativeDshPolicy ? { DSH_PERMISSION_MODE: packet.spec.nativeDshPolicy } : {}) } });
+        });
+        worker.once('error', error => { clearTimeout(timer); reject(error); });
+        worker.once('exit', code => { clearTimeout(timer); if (code) reject(new Error('程序检测进程退出 (' + code + ')')); });
+    });
+}
+
 function scanInstallations() {
     return AGENTS.map(agent => {
         try {
@@ -302,7 +406,7 @@ function detectInstallations(emit, id) {
     const child = spawn(process.execPath, [__filename, 'detect'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     let output = '';
     let failed;
-    const timer = setTimeout(() => child.kill(), 32000);
+    const timer = setTimeout(() => child.kill(), policy.discovery);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
         output += chunk;
@@ -321,13 +425,87 @@ function detectInstallations(emit, id) {
     });
 }
 
+// Native presentation is a separate channel. It never enters a delegated result or task journal.
+class NativeFeed {
+    constructor(send) { this.send=send; this.rows=new Map(); }
+    put(key,kind,label,text,append=false,status='') {
+        if (typeof text!=='string' || !text) return;
+        const old=this.rows.get(key);
+        let body=(append && old ? old.text : '')+text;
+        if (body.length>24000) body='…'+body.slice(-23999);
+        if (old?.text===body && old.label===label && old.status===status) return;
+        this.rows.set(key,{kind,label,text:body,status});
+        let size=0;
+        for(const [id,row] of [...this.rows].reverse()) {
+            size+=row.text.length;
+            if(size>90000 || this.rows.size>36 && id===this.rows.keys().next().value) this.rows.delete(id);
+        }
+        if(!this.timer)this.timer=setTimeout(()=>this.flush(),160);
+    }
+    flush() {
+        if(!this.timer)return;
+        clearTimeout(this.timer); this.timer=null;
+        this.send({items:[...this.rows.values()]});
+    }
+    acp(u) {
+        if(!u)return;
+        if (u.sessionUpdate==='agent_thought_chunk' && u.content?.type==='text') {
+            this.put('thought:'+(u.messageId || this.block || 0),'thought','思考',u.content.text,true);
+        } else if(u.sessionUpdate==='agent_message_chunk' || u.sessionUpdate==='tool_call') {
+            this.block=(this.block||0)+1;
+        }
+        if(['tool_call','tool_call_update'].includes(u.sessionUpdate) && u.toolCallId) {
+            const key='tool:'+u.toolCallId, last=this.rows.get(key);
+            const status=u.status?publicStatus(u.status):(last?.status || '等待');
+            const preview=(Array.isArray(u.content)?u.content:[]).filter(part=>part && userVisible(part)).map(part=>{
+                if(part.type==='content' && part.content?.type==='text' && userVisible(part.content))return part.content.text;
+                if(part.type==='diff' && typeof part.path==='string')return '修改文件 · '+part.path;
+                return '';
+            }).filter(Boolean).join('\n');
+            this.put(key,'tool',safeError(u.title || last?.label || u.kind || '工具'),preview || last?.text || status,false,status);
+        }
+        if(['plan','plan_update'].includes(u.sessionUpdate) && Array.isArray(u.entries))
+            this.put('plan','plan','计划',u.entries.filter(e=>e && userVisible(e)).slice(0,80).map(e=>publicStatus(e.status)+'  '+(e.content||'')).join('\n'));
+    }
+    codex(method,p) {
+        if(method==='item/reasoning/summaryTextDelta' && p.itemId)
+            this.put('summary:'+p.itemId+':'+(p.summaryIndex||0),'summary','思考摘要',p.delta,true);
+        if(method==='turn/plan/updated' && Array.isArray(p.plan))
+            this.put('plan','plan','计划',p.plan.filter(Boolean).slice(0,80).map(e=>publicStatus(e.status)+'  '+(e.step||'')).join('\n'));
+        const item=p.item;
+        if(!item?.id || !['item/started','item/completed'].includes(method))return;
+        if(item.type==='reasoning' && Array.isArray(item.summary)) {
+            item.summary.forEach((s,i)=>this.put('summary:'+item.id+':'+i,'summary','思考摘要',s));
+            return;
+        }
+        const titles={commandExecution:'终端命令',fileChange:'文件修改',mcpToolCall:'MCP 工具',dynamicToolCall:'工具',
+            webSearch:'网页搜索',imageView:'查看图片',collabAgentToolCall:'Agent 协作'};
+        if(!Object.hasOwn(titles,item.type))return;
+        let label=titles[item.type];
+        if(['mcpToolCall','dynamicToolCall'].includes(item.type)) label+=' · '+[item.server,item.tool].filter(Boolean).join('/');
+        const status=publicStatus(item.status || (method==='item/completed'?'completed':'inProgress'));
+        const detail=item.type==='fileChange' && Array.isArray(item.changes)?item.changes.map(c=>c?.path).filter(Boolean).join('\n'):
+            item.type==='commandExecution' && typeof item.aggregatedOutput==='string'?item.aggregatedOutput:'';
+        this.put('tool:'+item.id,'tool',safeError(label),detail || status,false,status);
+    }
+}
+function publicStatus(status) {
+    return ({pending:'等待',in_progress:'进行中',inProgress:'进行中',completed:'完成',failed:'失败',declined:'已拒绝',
+        cancelled:'已取消',interrupted:'已中断'})[status] || String(status || '更新');
+}
+function userVisible(block) {
+    const audience=block?.annotations?.audience;
+    return audience==null || Array.isArray(audience) && audience.includes('user');
+}
+
 class AgentSession {
     constructor(agent, workspace, handler, mcp, resolver = recipe) {
         this.agent = agent;
-        this.workspace = workspace;
+        this.filePolicy = panePolicy(agent, workspace.filePolicy);
+        this.workspace = { ...workspace, filePolicy: this.filePolicy };
         this.handler = handler;
         this.mcp = mcp;
-        this.definition = resolver(agent, workspace, mcp);
+        if (resolver !== recipe) this.definition = resolver(provider(agent), workspace, mcp);
     }
 
     async connect(oldSessionId) {
@@ -335,11 +513,16 @@ class AgentSession {
             if (oldSessionId && this.sessionId !== oldSessionId) throw new Error('连接的会话与保存的会话编号不一致。');
             return;
         }
-        const spec = this.definition;
-        this.peer = new RpcPeer(spec.command, spec.args, { cwd: spec.cwd, env: spec.env },
+        const spec = this.definition || (this.definition = await resolveLaunch(provider(this.agent), this.workspace, this.mcp));
+        const peer = new RpcPeer(spec.command, spec.args, { cwd: spec.cwd, env: spec.env },
             (method, params) => this.event(method, params),
             (method, params) => this.serverRequest(method, params),
-            error => this.turn?.reject?.(error));
+            error => {
+                if (this.peer !== peer) return;
+                this.turn?.reject?.(error);
+                this.handler('disconnected', { text: safeError(error), intentional: peer.closing === true });
+            }, (event, value) => this.workspace.diagnostic?.(event, this.agent, value));
+        this.peer = peer;
         try {
             this.sessionId = spec.protocol === 'codex' ? await this.openCodex(oldSessionId) : await this.openAcp(oldSessionId);
             if (!this.sessionId) throw new Error('Agent 没有返回会话编号。');
@@ -348,7 +531,13 @@ class AgentSession {
             this.handler('session', { sessionId: this.sessionId });
         } catch (error) {
             this.close();
-            throw oldSessionId ? new Error('恢复原会话失败，已保留会话编号。' + safeError(error)) : error;
+            if (spec.protocol === 'acp' && !spec.nativeDshPolicy && ['read-only','workspace-write'].includes(this.filePolicy))
+                error.message += ' 当前使用 Windows 文件沙箱，原生程序的缓存写入或联网可能受限。';
+            if (oldSessionId && /already has an active writer/i.test(error.message)) {
+                error.writerBusy = true;
+                error.message = '原生会话已由另一客户端占用，可在持有该会话的窗口继续，或待其释放后再连接。' + safeError(error);
+            } else if (oldSessionId) error.message = '恢复原会话失败，已保留会话编号。' + safeError(error);
+            throw error;
         }
     }
 
@@ -364,9 +553,10 @@ class AgentSession {
     }
 
     async openCodex(oldSessionId) {
-        await this.peer.call('initialize', { clientInfo: { name: 'relaypane', version: '1.0.0' }, capabilities: { experimentalApi: true } });
+        await this.peer.call('initialize', { clientInfo: { name: 'relaypane', version: '1.1.0' }, capabilities: { experimentalApi: true } });
         this.peer.notify('initialized', {});
-        const opts = { cwd: this.workspace.directory, approvalPolicy: 'never', developerInstructions: roleInstructions(this.agent, this.workspace.main) };
+        const opts = { cwd: this.workspace.directory, sandbox: this.filePolicy === 'full' ? 'danger-full-access' : this.filePolicy,
+            approvalPolicy: this.filePolicy === 'full' ? 'on-request' : 'never', developerInstructions: roleInstructions(this.agent, this.workspace.main, this.workspace.collaboration) };
         const result = oldSessionId
             ? await this.peer.call('thread/resume', { ...opts, threadId: oldSessionId, excludeTurns: true })
             : await this.peer.call('thread/start', { ...opts, serviceName: 'relaypane' });
@@ -374,8 +564,27 @@ class AgentSession {
         return result.thread?.id;
     }
 
+    async readNativeTurn(threadId, turnId, clientId) {
+        const spec = this.definition || (this.definition = await resolveLaunch(provider(this.agent), this.workspace, this.mcp));
+        const peer = new RpcPeer(spec.command, spec.args, { cwd: spec.cwd, env: spec.env },
+            () => {}, () => { throw new Error('只读核对连接。'); }, () => {});
+        try {
+            await peer.call('initialize', { clientInfo: { name: 'relaypane-reader', version: '1.1.0' }, capabilities: { experimentalApi: true } });
+            peer.notify('initialized', {});
+            const response = await peer.call('thread/read', { threadId, includeTurns: true });
+            if (response.thread?.id !== threadId) throw new Error('原会话编号不匹配。');
+            return response.thread.turns?.find(t => turnId ? t.id === turnId :
+                clientId && t.items?.some(item => item.type === 'userMessage' && item.clientId === clientId));
+        } finally { peer.close(); }
+    }
+
     async checkConnection() {
-        if (this.definition.protocol !== 'codex') return '官方 ACP 会话已连接。';
+        if (this.definition.protocol !== 'codex') {
+            if (this.acpCapabilities?.sessionCapabilities?.list)
+                await this.peer.call('session/list', { cwd: this.definition.agentDirectory || this.workspace.directory });
+            if (this.peer.closed || this.peer.closing) throw connectionError(new Error('ACP 管道已关闭。'));
+            return '官方 ACP 会话已连接。';
+        }
         const result = await this.peer.call('account/read', { refreshToken: false });
         if (result.requiresOpenaiAuth && !result.account) throw new Error('Codex 尚未登录。请先在官方 Codex 中登录。');
         return result.account ? '官方 App Server 已连接，已读到本机登录状态。' : '官方 App Server 已连接。';
@@ -383,7 +592,9 @@ class AgentSession {
 
     async openAcp(oldSessionId) {
         const capabilities = await this.peer.call('initialize', { protocolVersion: 1, clientCapabilities: {},
-            clientInfo: { name: 'relaypane', version: '1.0.0' } });
+            clientInfo: { name: 'relaypane', version: '1.1.0' } });
+        this.nativeIdentity=[capabilities?.agentInfo?.title || capabilities?.agentInfo?.name,capabilities?.agentInfo?.version].filter(Boolean).join(' ');
+        this.acpCapabilities = capabilities?.agentCapabilities || {};
         const mcp = this.mcp && { ...this.mcp };
         if (mcp && this.definition.wsl) mcp.command = windowsToWsl(mcp.command, this.definition.wsl);
         const params = { cwd: this.definition.agentDirectory || this.workspace.directory, mcpServers: mcp ? [mcp] : [] };
@@ -409,19 +620,18 @@ class AgentSession {
     async codexCatalog(refresh) {
         if (!refresh && this.catalog) return this.catalog;
         const list = (method, params = {}) => this.peer.call(method, params).then(result => result.data || []);
-        const [models, modes, access] = await Promise.all([
+        const [models, modes] = await Promise.all([
             list('model/list', { limit: 100, ...(this.codexDefaults?.modelProvider ? { modelProvider: this.codexDefaults.modelProvider } : {}) }),
-            list('collaborationMode/list').catch(() => []),
-            list('permissionProfile/list', { cwd: this.workspace.directory, limit: 100 }).catch(() => [])
+            list('collaborationMode/list').catch(() => [])
         ]);
-        this.catalog = { models, modes, access };
+        this.catalog = { models, modes };
         return this.catalog;
     }
 
     async settingsFields(preferences = {}, refresh = false) {
-        if (this.agent === 'Hermes') return [];
+        if (provider(this.agent) === 'Hermes') return [];
         if (this.definition.protocol === 'codex') {
-            const { models, modes, access } = await this.codexCatalog(refresh);
+            const { models, modes } = await this.codexCatalog(refresh);
             const defaults = this.codexDefaults || {};
             const activeModel = preferences.model || defaults.model || models.find(item => item.isDefault)?.model;
             const model = models.find(item => (item.model || item.id) === activeModel);
@@ -430,12 +640,7 @@ class AgentSession {
                 settingField('effort', preferences.effort || (preferences.model ? model?.defaultReasoningEffort : defaults.reasoningEffort) || model?.defaultReasoningEffort,
                     (model?.supportedReasoningEfforts || []).map(item => ({ value: item.reasoningEffort, label: EFFORT_NAMES[item.reasoningEffort] || item.reasoningEffort }))),
                 settingField('mode', preferences.mode || defaults.collaborationMode?.mode || 'default',
-                    modes.filter(item => item.mode && item.name).map(item => ({ value: item.mode, label: MODE_NAMES[item.mode] || item.name }))),
-                settingField('access', preferences.access || defaults.activePermissionProfile?.id ||
-                    ({ readOnly: ':read-only', workspaceWrite: ':workspace', dangerFullAccess: ':danger-full-access' })[defaults.sandbox?.type],
-                    access.filter(profile => profile.allowed === true).map(profile => ({ value: profile.id, label: ACCESS_NAMES[profile.id] || profile.name || profile.id }))),
-                settingField('approval', preferences.approval || 'never',
-                    [{ value: 'never', label: '不弹审阅' }, { value: 'on-request', label: '按需确认' }])
+                    modes.filter(item => item.mode && item.name).map(item => ({ value: item.mode, label: MODE_NAMES[item.mode] || item.name })))
             ];
             return fields.filter(field => field.choices.length);
         }
@@ -485,8 +690,8 @@ class AgentSession {
     }
 
     async prepareSettings(preferences) {
-        if (this.agent === 'Hermes' || !preferences || !Object.keys(preferences).length)
-            return this.definition.protocol === 'codex' ? { approvalPolicy: 'never' } : {};
+        if (provider(this.agent) === 'Hermes' || !preferences || !Object.keys(preferences).length)
+            return this.definition.protocol === 'codex' ? codexSecurity(this.filePolicy, this.workspace.directory) : {};
         const fields = await this.applySettings(preferences);
         if (this.definition.protocol !== 'codex') return {};
         const current = id => fields.find(field => field.id === id)?.current;
@@ -495,8 +700,7 @@ class AgentSession {
         const options = {
             ...(preferences.model ? { model: preferences.model } : {}),
             ...(preferences.effort || preferences.model && effort ? { effort } : {}),
-            ...(preferences.access ? { permissions: preferences.access } : {}),
-            approvalPolicy: preferences.approval || 'never'
+            ...codexSecurity(this.filePolicy, this.workspace.directory)
         };
         if (preferences.mode) {
             if (!effectiveModel) throw new Error('请先选择 Codex 模型，再切换模式。');
@@ -509,10 +713,12 @@ class AgentSession {
     async prompt(text, origin, roster, options = {}) {
         if (this.turn) throw new Error('此 Agent 正在回复。');
         const turn = { text: '', item: null, cancelled: false, messages: [], toolEpoch: 0, options };
+        turn.feed = new NativeFeed(payload=>this.handler('nativeFeed',payload));
         const codex = this.definition.protocol === 'codex';
-        const context = codex && !options.collaborationMode ? [] : [roleInstructions(this.agent, this.workspace.main)];
+        const context = codex && !options.collaborationMode ? [] : [roleInstructions(this.agent, this.workspace.main, this.workspace.collaboration)];
         if (roster) context.push(roster);
-        if (origin?.source) context.push(origin.manual
+        if (origin?.source && this.workspace.collaboration) context.push('Message from ' + LABEL[origin.source] + ' to ' + LABEL[this.agent] + (origin.replyTo ? ' · result of task ' + origin.replyTo : ' · appended to this conversation') + '.');
+        else if (origin?.source) context.push(origin.manual
             ? `The user sent the following request directly using @${LABEL[this.agent]}. Reply in this pane for the user.`
             : `The following request was delegated by the main agent, ${LABEL[origin.source]}. Your final public reply is the result of its ask_agent call.`);
         // Keep the original input in its own block so its Markdown and whitespace are preserved.
@@ -539,6 +745,7 @@ class AgentSession {
             this.handler('presentation', { progress: messages.filter(message => !final.includes(message)).map(message => message.text).join('\n\n') });
             return reply;
         } finally {
+            turn.feed.flush();
             this.turn = null;
         }
     }
@@ -546,7 +753,7 @@ class AgentSession {
     acceptTurn(turn) {
         if (turn.accepted) return;
         turn.accepted = true;
-        this.handler('accepted', { sessionId: this.sessionId });
+        this.handler('accepted', { sessionId: this.sessionId, nativeTurn: turn.id });
     }
 
     async promptCodex(input, turn) {
@@ -554,14 +761,16 @@ class AgentSession {
         const finished = new Promise((resolve, reject) => {
             turn.resolve = resolve;
             turn.reject = reject;
-            timer = setTimeout(() => reject(new Error('Codex 回复超时。')), TURN_TIMEOUT);
+            timer = clockTimer(() => reject(connectionError(new Error('Codex 达到配置的回合时限。'))), TURN_TIMEOUT);
         });
         finished.catch(() => {});
         try {
+            turn.beforeStart = [];
             const started = await this.peer.call('turn/start', { threadId: this.sessionId,
-                input: input.map(block => ({ ...block, text_elements: [] })), ...turn.options });
+                input: input.map(block => ({ ...block, text_elements: [] })), ...turn.options, ...codexSecurity(this.filePolicy, this.workspace.directory) });
             turn.id = started.turn?.id;
-            if (turn.id) {
+            if (!turn.id) throw connectionError(new Error('原生服务未确认回合编号。'));
+            {
                 const { model, effort, permissions, approvalPolicy, collaborationMode } = turn.options;
                 this.codexDefaults = { ...this.codexDefaults,
                     ...(model ? { model } : {}),
@@ -572,6 +781,9 @@ class AgentSession {
                 };
                 this.acceptTurn(turn);
             }
+            const pending = turn.beforeStart;
+            delete turn.beforeStart;
+            for (const [method, params] of pending) this.event(method, params);
             if (turn.cancelled && turn.id) await this.peer.call('turn/interrupt', { threadId: this.sessionId, turnId: turn.id });
             await finished;
         } finally { clearTimeout(timer); }
@@ -582,10 +794,10 @@ class AgentSession {
         if (this.definition.protocol !== 'codex' || !current?.id || current.cancelled) return false;
         try {
             await this.peer.call('turn/steer', { threadId: this.sessionId, expectedTurnId: current.id,
-                input: [{ type: 'text', text, text_elements: [] }] }, 10000);
+                input: [{ type: 'text', text, text_elements: [] }] }, policy.steer);
             return true;
         } catch (error) {
-            if (!error.remote) throw error;
+            if (!error.remote || transient(error)) throw error;
             return false;
         }
     }
@@ -596,10 +808,17 @@ class AgentSession {
             this.rememberAcpSettings(params.update);
         const turn = this.turn;
         if (!turn) return;
+        if ((params.sessionId || params.threadId) === this.sessionId && (!turn.id || !params.turnId || params.turnId === turn.id)) {
+            const kind = params.update?.sessionUpdate || params.item?.type || method;
+            const activity = /tool|command|fileChange|mcp/i.test(kind) ? 'tool' : /message|delta/i.test(kind) ? 'stream' : 'native';
+            this.handler('activity', { activity });
+        }
         if (this.definition.protocol === 'acp') {
             if (method !== 'session/update' || params.sessionId !== this.sessionId) return;
             this.acceptTurn(turn);
             const item = params.update;
+            if (!userVisible(item) || !userVisible(item?.content)) return;
+            if (!turn.cancelled) turn.feed?.acp(item);
             if (item?.sessionUpdate === 'tool_call') {
                 turn.toolEpoch++;
                 turn.acpBlock = null;
@@ -614,7 +833,12 @@ class AgentSession {
                 this.handler('reply', { text: turn.text });
             }
         } else {
+            if (turn.beforeStart && params.threadId === this.sessionId) {
+                if (['item/agentMessage/delta','item/started','item/completed','turn/completed','item/reasoning/summaryTextDelta','turn/plan/updated'].includes(method)) turn.beforeStart.push([method, params]);
+                return;
+            }
             if (params.threadId !== this.sessionId || (turn.id && params.turnId && params.turnId !== turn.id)) return;
+            if (!turn.cancelled && params.turnId === turn.id && turn.id) turn.feed?.codex(method,params);
             if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
                 if (turn.item !== params.itemId) { turn.item = params.itemId; turn.itemStart = turn.text.length; if (turn.text) turn.text += '\n\n'; }
                 turn.text += params.delta;
@@ -638,28 +862,36 @@ class AgentSession {
         if (!this.turn) throw new Error('没有对应的活动会话。');
         const active = !this.turn.cancelled;
         if (method === 'session/request_permission') {
-            const allowed = params.sessionId === this.sessionId && active &&
-                (params.options?.find(option => option.kind === 'allow_once') || params.options?.find(option => option.kind === 'allow_always'));
+            const current = this.turn;
+            const once = params.options?.find(option => option.kind === 'allow_once');
+            let allowed = active && params.sessionId === this.sessionId && !!once && this.filePolicy !== 'deny';
+            if (this.filePolicy === 'read-only' && ['edit','delete','move'].includes(params.toolCall?.kind))
+                allowed = false;
+            if (allowed && this.filePolicy !== 'full') {
+                allowed = !!(await this.handler('approval', { text: safeError(params.toolCall?.title || 'Agent 请求工具权限'),
+                    detail: [params.toolCall?.kind, ...(params.toolCall?.locations || []).map(l => l.path)].filter(Boolean).join('\n') }));
+            }
+            const choice = allowed && this.turn === current && !current.cancelled && once;
             const denied = params.options?.find(option => option.kind === 'reject_once');
-            const option = allowed || denied;
+            const option = choice || denied;
             return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
         }
-        const codexActive = active && params.threadId === this.sessionId &&
-            (!params.turnId || !this.turn.id || params.turnId === this.turn.id);
-        const asks = this.turn.options?.approvalPolicy === 'on-request';
+        const current = this.turn;
+        const codexActive = active && this.filePolicy === 'full' && params.threadId === this.sessionId &&
+            (!params.turnId || !current.id || params.turnId === current.id);
         if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-            const allow = codexActive && (!asks || await this.handler('approval', {
+            const allow = codexActive && (await this.handler('approval', {
                 text: safeError(params.command || params.reason || 'Codex 请求执行操作'),
                 detail: [params.cwd, params.grantRoot, params.networkApprovalContext?.host].filter(Boolean).join('\n')
             }));
-            return { decision: allow ? 'accept' : 'decline' };
+            return { decision: allow && this.turn === current && !current.cancelled ? 'accept' : 'decline' };
         }
         if (method === 'item/permissions/requestApproval') {
             const requested = params.permissions;
             const allow = codexActive && requested && typeof requested === 'object' && !Array.isArray(requested) &&
-                (!asks || await this.handler('approval', { text: safeError(params.reason || 'Codex 请求额外权限'),
+                (await this.handler('approval', { text: safeError(params.reason || 'Codex 请求额外权限'),
                     detail: JSON.stringify(requested, null, 2).slice(0, 1800) }));
-            return { permissions: allow ? requested : {}, scope: 'turn' };
+            return { permissions: allow && this.turn === current && !current.cancelled ? requested : {}, scope: 'turn' };
         }
         if (method === 'mcpServer/elicitation/request') return { action: 'decline', content: null };
         throw new Error('此原型不支持该 Agent 请求，请在对话里直接说明需要用户提供的信息。');
@@ -669,22 +901,27 @@ class AgentSession {
         if (!this.turn) return;
         const active = this.turn;
         active.cancelled = true;
-        if (this.definition.protocol === 'acp') this.peer.notify('session/cancel', { sessionId: this.sessionId });
+        if (this.definition.protocol === 'acp') {
+            try { this.peer.notify('session/cancel', { sessionId: this.sessionId }); } catch (error) { this.peer.fail(error); }
+        }
         else if (this.turn.id) this.peer.call('turn/interrupt', { threadId: this.sessionId, turnId: this.turn.id }).catch(() => {});
-        setTimeout(() => { if (this.turn === active) this.close(); }, 2500).unref();
+        setTimeout(() => { if (this.turn === active) this.close(); }, policy.interrupt).unref();
     }
 
     close() { this.peer?.close(); }
 }
 
 class Coordinator {
-    constructor(emit, endpoint, makeAgent = (...args) => new AgentSession(...args)) {
+    constructor(emit, endpoint, makeAgent = (...args) => new AgentSession(...args), store = new TaskStore(), diagnostics) {
         this.emit = emit;
         this.endpoint = endpoint;
         this.makeAgent = makeAgent;
         this.rooms = new Map();
+        this.store = store;
+        this.diagnostics = diagnostics;
         this.approvals = new Map();
         this.bindingAcks = new Map();
+        this.calls = new Map();
     }
 
     room(settings) {
@@ -692,7 +929,7 @@ class Coordinator {
         if (!fs.statSync(settings.directory).isDirectory()) throw new Error('项目目录不存在。');
         let room = this.rooms.get(settings.id);
         if (!room) this.rooms.set(settings.id, room = { ...settings, sessions: new Map(), connecting: new Map(), turns: new Map(),
-            queued: new Map(), flushing: new Set(), configuring: new Set(), sessionIds: { ...settings.sessionIds },
+            queued: new Map(), flushing: new Set(), configuring: new Set(), recovering: new Set(), idleAttempts: new Map(), sessionIds: { ...settings.sessionIds },
             unconfirmedBindings: new Set(),
             preferences: { ...settings.preferences } });
         if (room.directory !== settings.directory || room.main !== settings.main) {
@@ -705,7 +942,40 @@ class Coordinator {
         }
         room.directory = settings.directory;
         room.main = settings.main;
-        room.agents = settings.agents.filter(agent => AGENTS.includes(agent));
+        const agents = [...new Set(settings.agents.filter(agent => typeof agent === 'string' && AGENTS.includes(provider(agent))))];
+        const workers = agents.filter(a => a !== room.main);
+        if (!agents.includes(room.main) || new Set(workers.map(provider)).size !== workers.length ||
+            workers.some(a => a.startsWith('Peer') && provider(a) !== room.main))
+            throw new Error('每种软件最多打开一个子 Agent，同名主对话单独计数。');
+        const dirs = settings.directories || {};
+        const policies = Object.fromEntries(agents.map(a => [a, panePolicy(a, settings.filePolicies?.[a])]));
+        for (const agent of agents) {
+            const directory = dirs[agent] || settings.directory;
+            if (!path.isAbsolute(directory)) throw new Error('Agent 需要绝对工作目录。');
+            const previous = room.directories?.[agent] || room.directory;
+            if (room.filePolicies?.[agent] !== policies[agent] && room.sessions.has(agent)) {
+                if (room.turns.has(agent) || room.connecting.has(agent) || room.configuring.has(agent) || room.queued.has(agent))
+                    throw new Error('该面板正在工作，稍后再更改文件权限。');
+                const cached = room.sessions.get(agent);
+                const wrapped = p => p === 'read-only' || p === 'workspace-write';
+                if (provider(agent) === 'Codex' || (!cached.definition?.nativeDshPolicy && !wrapped(room.filePolicies?.[agent]) && !wrapped(policies[agent]))) {
+                    cached.filePolicy = policies[agent];
+                    if (cached.workspace) cached.workspace.filePolicy = policies[agent];
+                } else {
+                    cached.close();
+                    room.sessions.delete(agent);
+                }
+            }
+            if (previous !== directory && room.sessions.has(agent)) {
+                if (room.sessionIds[agent] || room.turns.has(agent) || room.connecting.has(agent)) throw new Error('已绑定的会话必须使用原工作目录。');
+                room.sessions.get(agent).close();
+                room.sessions.delete(agent);
+            }
+        }
+        room.directories = { ...room.directories, ...Object.fromEntries(agents.map(agent => [agent, dirs[agent] || settings.directory])) };
+        room.filePolicies = { ...room.filePolicies, ...policies };
+        room.collaboration = settings.collaboration === true;
+        room.agents = agents;
         room.confirmBinding = settings.confirmBinding === true;
         room.missingBindings = Array.isArray(settings.missingBindings) ? settings.missingBindings : [];
         room.rosterNotice = typeof settings.rosterNotice === 'string' ? settings.rosterNotice.slice(0, 2000) : '';
@@ -720,17 +990,36 @@ class Coordinator {
     async fromUser(packet) {
         try {
             const room = this.room(packet.workspace);
+            if (packet.target && room.collaboration) {
+                await this.post(room, packet.agent, packet.target, packet.text, packet.id, { manual: true });
+                this.emit({ type: 'received', workspace: room.id, agent: packet.agent, run: packet.id });
+                return;
+            }
             const { agent, text } = packet;
-            if (!packet.target && (room.turns.has(agent) || room.queued.has(agent)) && room.agents.includes(agent) &&
+            if (!packet.target) {
+                if (!room.agents.includes(agent) || typeof text !== 'string' || !text.trim() || text.length > 12000)
+                    throw new Error('面板必须已打开，消息必须在 1 到 12000 个字符之间。');
+                const known = this.store.room(room.id).get(packet.id);
+                const record = this.store.reserve(room.id, packet.id, agent, text, packet.origin);
+                this.emit({ type: 'received', workspace: room.id, agent, run: packet.id });
+                if (known && !packet.recovering) {
+                    if (record.phase === 'done' || record.phase === 'failed' || record.phase === 'unknown')
+                        this.publishStored(record);
+                    return;
+                }
+            }
+            if (!packet.target && (room.turns.has(agent) || room.queued.has(agent) || this.uncertain(room, agent)) && room.agents.includes(agent) &&
                 typeof text === 'string' && text.trim() && text.length <= 12000) {
                 const queue = room.queued.get(agent) || [];
                 if (queue.length >= 12) {
+                    this.store.save(this.store.room(room.id).get(packet.id), { phase: 'failed', error: '排队消息已达 12 条。' });
                     this.emit({ type: 'submissionError', workspace: room.id, agent, text: '排队消息已达 12 条。', draft: text });
                     return;
                 }
                 room.queued.set(agent, queue);
                 queue.push({ ...packet, queued: true });
-                this.emit({ type: 'queued', workspace: room.id, agent, text, remaining: queue.length });
+                queue.sort((a, b) => this.store.room(room.id).get(a.id).sequence - this.store.room(room.id).get(b.id).sequence);
+                this.emit({ type: 'queued', workspace: room.id, agent, run: packet.id, source: packet.origin?.source, text, remaining: queue.length });
                 void this.flush(room, agent);
             } else {
                 await this.dispatch(room, packet);
@@ -743,7 +1032,7 @@ class Coordinator {
     async dispatch(room, packet) {
         try {
             if (packet.target) await this.delegate(room, room.main, packet.target, packet.text, true, packet.id);
-            else await this.run(room, packet.agent, packet.text, packet.id, undefined, packet.queued);
+            else await this.run(room, packet.agent, packet.text, packet.id, packet.origin, packet.queued);
         } catch (error) { this.reportError(packet, error); }
     }
 
@@ -760,13 +1049,14 @@ class Coordinator {
     }
 
     async flush(room, agent) {
-        if (room.flushing.has(agent)) return;
+        if (this.closing || room.flushing.has(agent)) return;
         room.flushing.add(agent);
         try {
             while (true) {
                 const queue = room.queued.get(agent);
                 const active = room.turns.get(agent);
                 if (!active) {
+                    if (this.uncertain(room, agent)) return;
                     if (queue?.length) {
                         const next = queue.shift();
                         if (!queue.length) room.queued.delete(agent);
@@ -775,7 +1065,7 @@ class Coordinator {
                     return;
                 }
                 const session = room.sessions.get(agent);
-                if (!active.ready || active.cancelled || active.source || agent !== 'Codex' || !session?.steer) return;
+                if (!active.ready || active.cancelled || active.source || provider(agent) !== 'Codex' || !session?.steer) return;
                 const notice = agent === room.main ? this.roster(room) : null;
                 if (notice && notice !== active.roster && notice !== active.rosterAttempt) {
                     active.rosterAttempt = notice;
@@ -792,13 +1082,16 @@ class Coordinator {
                 }
                 if (!queue?.length) return;
                 const next = queue[0];
-                if (next.triedTurn === active.id) return;
+                if (next.origin || next.triedTurn === active.id) return;
                 next.triedTurn = active.id;
+                const record = this.store.room(room.id).get(next.id);
+                if (record) this.store.save(record, { phase: 'submitting', sessionId: session.sessionId, steer: true });
                 let sent;
                 try { sent = await session.steer(next.text); }
                 catch {
                     sent = null; // A transport failure can occur after the native agent receives the message.
                 }
+                if (record) this.store.save(record, { phase: sent === true ? 'steered' : sent === false ? 'queued' : 'unknown', error: sent == null ? '插话送达状态未知。' : undefined });
                 if (room.queued.get(agent) !== queue) continue;
                 if (sent !== false) {
                     queue.shift();
@@ -813,7 +1106,7 @@ class Coordinator {
         }
     }
 
-    openSession(room, agent) {
+    openSession(room, agent, retryLimit = policy.retries) {
         if (!room.sessionIds[agent] && room.missingBindings.includes(agent))
             return Promise.reject(new Error('历史里缺少这个 Agent 的原会话编号，无法恢复。'));
         if (room.connecting.has(agent)) return room.connecting.get(agent);
@@ -821,14 +1114,51 @@ class Coordinator {
             let session = room.sessions.get(agent);
             try {
                 if (!session || session.peer?.closed || session.peer?.closing) {
-                    const mcp = agent === room.main ? { name: 'local_collaboration', command: process.execPath,
+                    session?.close();
+                    const mcp = (agent === room.main || room.collaboration) ? { name: 'local_collaboration', command: process.execPath,
                         args: [__filename, 'mcp', this.endpoint, room.id, agent], env: [] } : null;
-                    session = this.makeAgent(agent, room, (type, payload) => {
+                    const scoped = { ...room, directory: room.directories[agent], filePolicy: room.filePolicies[agent], chatOnly: room.collaboration && agent === room.main,
+                        diagnostic: (event, pane, value) => this.diagnose(room, pane, event, value) };
+                    session = this.makeAgent(agent, scoped, (type, payload) => {
+                        if (room.sessions.get(agent) !== session) return;
                         const active = room.turns.get(agent);
                         if (type === 'session') return;
+                        if (type === 'disconnected') {
+                            if (payload.intentional) return;
+                            this.emit({ type: 'agentOffline', workspace: room.id, agent, text: payload.text });
+                            const attempts = room.idleAttempts.get(agent) || 0;
+                            if (!active && room.sessionIds[agent] && attempts < policy.retries && !this.closing && !room.connecting.has(agent)) {
+                                room.idleAttempts.set(agent, attempts + 1);
+                                setTimeout(() => {
+                                    if (this.closing || this.rooms.get(room.id) !== room || !room.agents.includes(agent) ||
+                                        room.sessions.get(agent) !== session || room.turns.has(agent)) return;
+                                    void this.openSession(room, agent, policy.retries - attempts - 1).then(() => this.emit({ type: 'agentOnline', workspace: room.id, agent }),
+                                        error => this.diagnose(room, agent, 'idle-reconnect', error));
+                                }, 1000).unref();
+                            }
+                            return;
+                        }
+                        if (active && (type === 'activity' || type === 'reply' || type === 'accepted')) {
+                            active.touch?.();
+                            if (active.source) room.turns.get(active.source)?.touch?.();
+                        }
+                        if (type === 'activity') {
+                            if (active?.record && (!active.lastActivity || Date.now() - active.lastActivity >= 5000)) {
+                                active.lastActivity = Date.now();
+                                this.store.save(active.record, { lastActivity: active.lastActivity, activity: payload.activity });
+                                this.emit({ type: 'progressState', workspace: room.id, agent, run: active.id, activity: payload.activity });
+                            }
+                            return;
+                        }
+                        if (active?.record && type === 'reply' && (!active.snapshot || Date.now() - active.snapshot >= 2000)) {
+                            this.store.save(active.record, { progress: payload.text });
+                            active.snapshot = Date.now();
+                        }
                         if (type === 'accepted') {
                             if (active) {
                                 active.ready = true;
+                                room.idleAttempts.delete(agent);
+                                if (active.record) this.store.save(active.record, { phase: 'accepted', nativeTurn: payload?.nativeTurn, sessionId: session.sessionId });
                                 void this.flush(room, agent);
                             }
                             return;
@@ -842,7 +1172,16 @@ class Coordinator {
                     }, mcp);
                     room.sessions.set(agent, session);
                 }
-                await session.connect(room.sessionIds[agent]);
+                for (let attempt = 0; ; attempt++) {
+                    try { await session.connect(room.sessionIds[agent]); break; }
+                    catch (error) {
+                        if (!transient(error) || attempt >= retryLimit || room.turns.get(agent)?.cancelled) throw error;
+                        this.diagnose(room, agent, 'reconnect', error);
+                        this.emit({ type:'nativeRetry', workspace:room.id, agent, source:room.turns.get(agent)?.source,
+                            text:'重连 ' + (attempt + 1) + '/' + retryLimit, detail:safeError(error) });
+                        await delay(Math.min(8000, 500 * 2 ** attempt));
+                    }
+                }
                 return session;
             } catch (error) {
                 session?.close();
@@ -883,7 +1222,7 @@ class Coordinator {
         let reserved = false;
         try {
             room = this.room(packet.workspace);
-            if (!room.agents.includes(agent) || agent === 'Hermes') throw new Error('该聊天框使用原生默认设置。');
+            if (!room.agents.includes(agent) || provider(agent) === 'Hermes') throw new Error('该聊天框使用原生默认设置。');
             if (room.turns.has(agent) || room.queued.has(agent) || room.flushing.has(agent) || room.configuring.has(agent))
                 throw new Error('请在该 Agent 空闲时更改设置。');
             room.configuring.add(agent);
@@ -921,7 +1260,7 @@ class Coordinator {
         if (!room.confirmBinding) { this.emit(packet); return; }
         room.unconfirmedBindings.add(agent);
         const persisted = await new Promise(resolve => {
-            const timer = setTimeout(() => this.bindingAck({ workspace: room.id, agent, run: active.id, sessionId }), 15000);
+            const timer = setTimeout(() => this.bindingAck({ workspace: room.id, agent, run: active.id, sessionId }), policy.binding);
             this.bindingAcks.set(active.id, { ...packet, resolve, timer });
             this.emit({ ...packet, confirm: true });
         });
@@ -942,8 +1281,11 @@ class Coordinator {
         if (room.turns.has(agent)) throw new Error(`${LABEL[agent]} 正在回复，请等本轮结束。`);
         if (room.configuring.has(agent)) throw new Error(`${LABEL[agent]} 正在切换设置，请稍等。`);
         if (typeof text !== 'string' || !text.trim() || text.length > 12000) throw new Error('消息必须在 1 到 12000 个字符之间。');
+        const record = this.store.reserve(room.id, runId, agent, text, origin);
+        if (record.phase === 'done') return record.result;
+        if (record.phase !== 'queued') throw new Error(record.error || '已有同编号任务，送达状态待核对。');
         const source = origin?.source;
-        const data = { id: runId, replies: 0, cancelled: false, source, manual: origin?.manual };
+        const data = { record, id: runId, replies: 0, cancelled: false, source, manual: origin?.manual };
         room.turns.set(agent, data);
         const notify = (type, payload) => this.emit({ ...payload, type, workspace: room.id, agent, run: runId, source });
         notify('start', { text, queued, remaining: room.queued.get(agent)?.length || 0 });
@@ -955,55 +1297,251 @@ class Coordinator {
             if (data.cancelled) throw new Error('已停止。');
             const options = session.prepareSettings ? await session.prepareSettings(room.preferences[agent]) : {};
             if (data.cancelled) throw new Error('已停止。');
-            notify('running', {});
-            if (agent !== 'Hermes' && session.settingsFields)
+            notify('running', { nativeIdentity:session.nativeIdentity || (session.definition?.protocol==='codex'?'Codex App Server':undefined) });
+            if (provider(agent) !== 'Hermes' && session.settingsFields)
                 void session.settingsFields(room.preferences[agent]).then(fields => {
                     if (room.turns.get(agent) === data && !data.cancelled) notify('settingsPreview', { fields });
                 }).catch(() => {});
             data.roster = agent === room.main ? this.roster(room) : null;
-            const reply = await session.prompt(text, origin, data.roster, options);
+            if (session.definition?.protocol === 'codex') options.clientUserMessageId = key(room.id, agent, runId);
+            this.store.save(record, { phase: 'submitting', sessionId: session.sessionId, clientId: options.clientUserMessageId });
+            let idleTimer;
+            let idleExpired = false;
+            data.touch = () => {
+                clearTimeout(idleTimer);
+                if (policy.idle) idleTimer = setTimeout(() => { idleExpired = true; session.stop(); }, policy.idle);
+            };
+            data.touch();
+            let reply;
+            try {
+                reply = await session.prompt(text, origin, data.roster, options);
+            } catch (error) {
+                if (idleExpired) throw connectionError(new Error('达到配置的空闲时限。'));
+                throw error;
+            } finally { clearTimeout(idleTimer); }
+            this.store.save(record, { phase: data.cancelled ? 'cancelled' : 'done', result: reply, progress: data.progress });
             if (data.cancelled) throw new Error('已停止。');
-            notify('finish', { ok: true, text: reply, progress: data.progress });
+            notify('finish', { phase: record.phase, ok: true, text: reply, progress: data.progress });
             return reply;
         } catch (error) {
-            if (!session?.sessionId || session.peer?.closed || session.peer?.closing || /超时|进程已退出/i.test(error.message)) {
+            if (!session?.sessionId || session.peer?.closed || session.peer?.closing || transient(error) || /超时|进程已退出/i.test(error.message)) {
                 session?.close();
                 room.sessions.delete(agent);
             }
-            const shown = data.cancelled ? new Error('已停止。') : error;
-            notify('finish', { ok: false, text: safeError(shown), cancelled: data.cancelled });
+            this.diagnose(room, agent, 'turn-failed', error);
+            const uncertain = transient(error) && ['submitting','accepted'].includes(record.phase);
+            const shown = data.cancelled && !uncertain ? new Error('已停止。') : error;
+            this.store.save(record, { phase: uncertain ? 'unknown' : data.cancelled ? 'cancelled' : 'failed', error: safeError(shown) });
+            if (uncertain) shown.message += ' 正在核对原会话，任务不会自动重发。';
+            notify('finish', { phase: record.phase, ok: false, text: safeError(shown), cancelled: data.cancelled });
             shown.handled = true;
             throw shown;
         } finally {
             this.rejectApprovals(room, agent);
-            if (agent === room.main) this.cancelDelegations(room, agent);
+            if (agent === room.main) this.cancelDelegations(room, agent, !data.cancelled, runId);
             room.turns.delete(agent);
-            void this.flush(room, agent);
+            if (origin?.async || (origin?.manual && !origin.replyTo && room.collaboration)) {
+                this.emit({ type: 'link', workspace: room.id, source, agent, run: runId, phase: record.phase === 'done' ? 'returning' : record.phase, text: record.result || record.error });
+                void this.deliverResult(room, record);
+            }
+            if (record.phase === 'unknown' && !this.closing) void this.recoverOne(room, record).catch(error => this.diagnose(room, agent, 'recover', error));
+            else void this.flush(room, agent);
         }
     }
 
     list(room, source) {
         return room.agents.filter(agent => agent !== source).map(agent => ({
-            name: LABEL[agent], aliases: ALIASES[agent] || [], busy: room.turns.has(agent) || room.queued.has(agent) || room.configuring.has(agent)
+            name: LABEL[agent], id: agent, directory: room.directories[agent], aliases: ALIASES[agent] || [], busy: room.turns.has(agent) || room.queued.has(agent) || room.configuring.has(agent)
         }));
     }
 
-    async tool(roomId, source, name, args) {
+    diagnose(room, agent, event, value) {
+        // Native stderr may contain prompts, paths, or secrets. Keep categories and codes only.
+        const detail = String(value?.message || value || '');
+        const category = detail.match(/EPIPE|ECONNRESET|ENOTFOUND|ETIMEDOUT|ECONNREFUSED|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED|\b[45]\d\d\b|超时|管道|进程已退出/i)?.[0];
+        logEvent(this.diagnostics, { room: room.id, agent, run: room.turns.get(agent)?.id, event, code: value?.code ?? category, method: value?.method });
+    }
+
+    target(room, source, name) {
+        if (typeof name !== 'string') return undefined;
+        const explicit = room.agents.find(agent => agent !== source && (name === agent || name === LABEL[agent]));
+        const base = resolveAgent(name);
+        if (base === room.main && room.agents.includes('Peer' + base) && source === room.main) return 'Peer' + base;
+        return explicit || room.agents.find(agent => agent !== source && provider(agent) === base);
+    }
+
+    async post(room, source, target, text, id, details) {
+        if (!room.agents.includes(source) || !room.agents.includes(target) || source === target)
+            throw new Error('请先打开目标 Agent。');
+        if (typeof text !== 'string' || !text.trim() || text.length > 10000) throw new Error('协作消息必须在 1 到 10000 个字符之间。');
+        const existing = this.store.room(room.id).get(id);
+        const origin = { source, ...details, async: !details.manual };
+        const record = this.store.reserve(room.id, id, target, text, origin);
+        if (!existing) {
+            this.emit({ type: 'link', workspace: room.id, source, agent: target, run: id, phase: 'sending', text });
+            void this.fromUser({ workspace: room, agent: target, id, text, origin, recovering: true });
+        }
+        return JSON.stringify({ taskId: id, phase: record.phase, result: record.result, error: record.error });
+    }
+
+    async deliverResult(room, record) {
+        const origin = record.origin;
+        if (this.closing || record.suppressReturn || !origin?.async || !room.agents.includes(origin.source) || !['done','failed'].includes(record.phase)) return;
+        const id = key('reply', record.id);
+        if (this.store.room(room.id).has(id)) return;
+        const message = record.phase === 'done' ? record.result : record.error;
+        // The complete result remains available by task ID even for very long replies.
+        const text = '[' + LABEL[record.agent] + ' → ' + LABEL[origin.source] + ' · ' + record.id + ']\n' + message;
+        await this.fromUser({ workspace: room, id, agent: origin.source, text: text.slice(0, 12000),
+            origin: { source: record.agent, replyTo: record.id, root: origin.root, manual: true } });
+    }
+
+    publishStored(record) {
+        this.emit({ type: 'restored', workspace: record.room, agent: record.agent, run: record.id,
+            phase: record.phase, text: record.result || record.error, progress: record.progress,
+            source: record.origin?.source });
+    }
+
+    ack(packet) {
+        if (!/^[a-f0-9]{32}$/.test(packet.workspace)) return;
+        const record = this.store.room(packet.workspace).get(packet.run);
+        if (record && record.agent === packet.agent && record.phase === packet.phase && record.ack !== record.phase)
+            this.store.save(record, { ack: record.phase });
+    }
+
+    uncertain(room, agent) {
+        return [...this.store.room(room.id).values()].some(record => record.agent === agent && record.phase === 'unknown');
+    }
+
+    resolveUnknown(packet) {
+        const room = this.room(packet.workspace);
+        for (const id of packet.runs || []) {
+            const record = this.store.room(room.id).get(id);
+            if (!record || record.agent !== packet.agent || record.phase !== 'unknown' || room.recovering.has(id)) continue;
+            this.store.save(record, { phase: 'resolved', error: '已由用户核对，原任务不再提交。', suppressReturn: true });
+            this.publishStored(record);
+        }
+        return this.recover(packet.workspace);
+    }
+
+    async recover(settings) {
+        const room = this.room(settings);
+        await Promise.all(room.agents.map(async agent => {
+            const tasks = [...this.store.room(room.id).values()].filter(r => r.agent === agent).sort((a, b) => a.sequence - b.sequence);
+            for (const record of tasks.filter(r => r.phase !== 'queued')) {
+                if (room.turns.get(agent)?.id === record.id || room.recovering.has(record.id)) continue;
+                if (['accepted','submitting','unknown'].includes(record.phase)) await this.recoverOne(room, record);
+                else if (['done','failed','cancelled','resolved'].includes(record.phase)) {
+                    if (record.ack !== record.phase) this.publishStored(record);
+                    void this.deliverResult(room, record);
+                }
+            }
+            if (tasks.some(r => ['accepted','submitting','unknown'].includes(r.phase))) return;
+            for (const record of tasks.filter(r => r.phase === 'queued')) {
+                if (room.turns.get(agent)?.id === record.id || room.queued.get(agent)?.some(p => p.id === record.id)) continue;
+                void this.fromUser({ workspace: settings, agent, text: record.input, id: record.id, origin: record.origin, recovering: true });
+            }
+            void this.flush(room, agent);
+        }));
+    }
+
+    async recoverOne(room, record) {
+        const agent = record.agent;
+        if (room.recovering.has(record.id) || room.turns.has(agent) || this.closing) return;
+        room.recovering.add(record.id);
+        const active = { id: record.id, record, recovering: true, cancelled: false, source: record.origin?.source };
+        room.turns.set(agent, active);
+        try {
+            if (!record.sessionId || room.sessionIds[agent] !== record.sessionId) throw new Error('原会话绑定无法核对。');
+            if (provider(agent) !== 'Codex' || (!record.nativeTurn && !record.clientId) || record.steer) {
+                await this.openSession(room, agent);
+                throw new Error('原会话已恢复，原生接口无法确认这次提交的结果。');
+            }
+            const reader = this.makeAgent(agent, { ...room, directory: room.directories[agent] }, () => {}, null);
+            let failures = 0;
+            while (!this.closing && !active.cancelled) {
+                let turn;
+                try {
+                    turn = await reader.readNativeTurn(record.sessionId, record.nativeTurn, record.clientId);
+                    if (turn && !record.nativeTurn) this.store.save(record, { nativeTurn: turn.id });
+                    failures = 0;
+                } catch (error) {
+                    if (!transient(error) || failures++ >= policy.retries) throw error;
+                    await delay(500 * 2 ** failures);
+                    continue;
+                }
+                if (!turn) throw new Error('原会话中尚未找到对应回合。');
+                if (turn.status === 'completed') {
+                    const messages = (turn.items || []).filter(i => i.type === 'agentMessage' && i.text);
+                    const final = messages.findLast(i => i.phase === 'final_answer') || messages.findLast(i => i.phase !== 'commentary');
+                    if (!final) throw new Error('已找到完成回合，尚未找到最终正文。');
+                    this.store.save(record, { phase: 'done', result: final.text });
+                    break;
+                }
+                if (['failed','interrupted'].includes(turn.status)) {
+                    this.store.save(record, { phase: turn.status === 'interrupted' && record.cancelRequested ? 'cancelled' : 'failed', error: safeError(turn.error?.message || '原生回合已中断。') });
+                    break;
+                }
+                if (active.interruptError) throw new Error(active.interruptError);
+                if (turn.status !== 'inProgress') throw new Error('原生回合状态待确认。');
+                if (record.cancelRequested && !active.interrupting) this.cancelTurn(room, agent);
+                this.emit({ type: 'tracking', workspace: room.id, agent, run: record.id, text: record.progress });
+                await new Promise(resolve => { const timer = setTimeout(resolve, 15000); active.wake = () => { clearTimeout(timer); resolve(); }; });
+            }
+            if (active.cancelled && !this.closing) this.store.save(record, { phase: 'unknown', error: '已请求停止，原生回合终态待确认。' });
+        } catch (error) {
+            this.diagnose(room, agent, 'recovery', error);
+            this.store.save(record, { phase: 'unknown', error: safeError(error) + ' 请核对后再继续。' });
+        } finally {
+            room.recovering.delete(record.id);
+            room.turns.delete(agent);
+        }
+        if (!this.closing) {
+            this.publishStored(record);
+            void this.deliverResult(room, record);
+            if (record.phase !== 'unknown') void this.flush(room, agent);
+        }
+    }
+
+    cancelCall(roomId, source, callId) {
+        const call = this.calls.get(callId);
+        if (!call || call.room.id !== roomId || call.source !== source) return;
+        if (call.room.turns.get(call.target)?.id === call.id) this.cancelTurn(call.room, call.target);
+    }
+
+    async tool(roomId, source, name, args, callId) {
         const room = this.rooms.get(roomId);
         const active = room?.turns.get(source);
-        if (!active || room.main !== source || active.cancelled) throw new Error('没有已授权的主 Agent 回合。');
+        if (!active || (!room.collaboration && room.main !== source) || active.cancelled) throw new Error('没有已授权的主 Agent 回合。');
         if (name === 'list_agents') return JSON.stringify({ agents: this.list(room, source), roster: this.roster(room) });
+        if (room.collaboration && name === 'task_status') {
+            const record = this.store.room(roomId).get(args?.taskId);
+            if (!record || (record.origin?.source !== source && record.agent !== source)) throw new Error('未找到当前面板的任务。');
+            return JSON.stringify({ phase: record.phase, result: record.result, error: record.error, progress: record.progress });
+        }
+        if (room.collaboration && name === 'send_to_agent') {
+            const target = this.target(room, source, args?.agent);
+            if (!target) throw new Error('请选择已打开的其他聊天框。');
+            const id = key(roomId, active.record?.origin?.root || active.id, source, target, args.requestKey || args.message);
+            return await this.post(room, source, target, args.message, id, { parent: active.id, root: active.record?.origin?.root || active.id });
+        }
         if (name !== 'ask_agent') throw new Error('未知协作工具。');
-        const target = resolveAgent(args?.agent);
-        if (!target) throw new Error('请选择已打开的 Agent。');
-        return this.delegate(room, source, target, args?.message, false);
+        const target = this.target(room, source, args?.agent);
+        if (!target) throw new Error('请选择已打开的 Agent。' + this.roster(room));
+        if (room.collaboration && source !== room.main) throw new Error('子 Agent 请用 send_to_agent 追加消息，避免相互等待。');
+        const id = key(room.id, active.id, source, target, args?.requestKey || args?.message);
+        if (callId) this.calls.set(callId, { room, source, target, id });
+        try { return await this.delegate(room, source, target, args?.message, false, id); }
+        finally { if (callId) this.calls.delete(callId); }
     }
 
     async delegate(room, source, target, text, manual, requestId = randomBytes(12).toString('hex')) {
         const active = room.turns.get(source);
         if (source !== room.main || target === source || !room.agents.includes(target)) throw new Error('请先打开目标 Agent。' + this.roster(room));
+        const previous = this.store.room(room.id).get(requestId);
+        if (previous?.phase === 'done' && previous.input === text) return previous.result;
         if (room.turns.has(target) || room.queued.has(target) || room.configuring.has(target)) throw new Error(`${LABEL[target]} 正在处理请求。`);
-        if (!manual && (!active || active.cancelled || active.replies >= 3)) throw new Error('当前主 Agent 回合已结束或已达到 3 次协作上限。');
+        if (!manual && (!active || active.cancelled || (!room.collaboration && active.replies >= 3))) throw new Error('当前主 Agent 回合已结束或已达到 3 次协作上限。');
         if (typeof text !== 'string' || !text.trim() || text.length > 10000) throw new Error('协作消息必须在 1 到 10000 个字符之间。');
         if (!manual) active.replies++;
         const link = (phase, body) => this.emit({ type: 'link', workspace: room.id, source, agent: target, run: requestId, phase, text: body });
@@ -1018,9 +1556,24 @@ class Coordinator {
         }
     }
 
+    stopWorkspace(settings) {
+        const room = this.room(settings);
+        for (const record of this.store.room(room.id).values()) {
+            if (record.phase === 'queued') this.store.save(record, { phase: 'cancelled', error: '已停止。', suppressReturn: true });
+            else if (['submitting','accepted','unknown'].includes(record.phase) || (record.origin?.async && !record.suppressReturn))
+                this.store.save(record, { cancelRequested: true, suppressReturn: true });
+        }
+        for (const agent of room.agents) this.stop({ workspace: room.id, agent });
+        this.emit({ type: 'stopRecorded', workspace: room.id });
+    }
+
     stop(packet) {
         const room = this.rooms.get(packet.workspace);
         if (!room) return;
+        for (const record of this.store.room(room.id).values()) {
+            if (record.agent === packet.agent && record.phase === 'queued')
+                this.store.save(record, { phase: 'cancelled', error: '已停止。' });
+        }
         const queued = room.queued.get(packet.agent);
         if (queued?.length) {
             room.queued.delete(packet.agent);
@@ -1033,15 +1586,25 @@ class Coordinator {
     cancelTurn(room, agent) {
         const active = room.turns.get(agent);
         if (!active || active.cancelled) return;
-        active.cancelled = true;
         this.rejectApprovals(room, agent);
-        room.sessions.get(agent)?.stop();
+        if (active.record) this.store.save(active.record, { cancelRequested: true });
+        if (active.recovering) {
+            if (active.interrupting) return;
+            active.interrupting = true;
+            void this.openSession(room, agent).then(session => session.peer.call('turn/interrupt', {
+                threadId: active.record.sessionId, turnId: active.record.nativeTurn
+            })).catch(error => { active.interruptError = '停止请求尚未确认。' + safeError(error); })
+                .finally(() => active.wake?.());
+        } else {
+            active.cancelled = true;
+            room.sessions.get(agent)?.stop();
+        }
     }
 
     askApproval(room, agent, turn, payload) {
         const id = randomBytes(12).toString('hex');
         return new Promise(resolve => {
-            const timer = setTimeout(() => this.approvalDecision(id, false), 120000);
+            const timer = clockTimer(() => this.approvalDecision(id, false), policy.approval);
             this.approvals.set(id, { room, agent, resolve, timer });
             this.emit({ type: 'approval', workspace: room.id, agent, run: turn.id, id, ...payload });
         });
@@ -1060,9 +1623,24 @@ class Coordinator {
             if (pending.room === room && pending.agent === agent) this.approvalDecision(id, false);
     }
 
-    cancelDelegations(room, source) {
+    cancelDelegations(room, source, preserveAsync = false, parentId) {
         for (const [agent, data] of room.turns) {
-            if (data.source === source && !data.manual) this.cancelTurn(room, agent);
+            const origin = data.record?.origin;
+            if (data.source === source && !data.manual && !(preserveAsync && origin?.async) &&
+                (!parentId || !origin?.parent || origin.parent === parentId)) this.cancelTurn(room, agent);
+        }
+        if (preserveAsync) return;
+        for (const [agent, queue] of room.queued) {
+            const keep = queue.filter(entry => {
+                if (entry.origin?.source !== source || entry.origin.manual || (parentId && entry.origin.parent !== parentId)) return true;
+                const record = this.store.room(room.id).get(entry.id);
+                if (record) this.store.save(record, { phase: 'cancelled', error: '主任务已停止。' });
+                return false;
+            });
+            if (queue.length === keep.length) continue;
+            if (keep.length) room.queued.set(agent, keep);
+            else room.queued.delete(agent);
+            this.emit({ type: 'queueChanged', workspace: room.id, agent, remaining: keep.length });
         }
     }
 
@@ -1074,6 +1652,7 @@ class Coordinator {
     }
 
     close() {
+        this.closing = true;
         for (const pending of this.bindingAcks.values()) this.bindingAck(pending);
         for (const id of this.approvals.keys()) this.approvalDecision(id, false);
         for (const room of this.rooms.values()) {
@@ -1084,19 +1663,23 @@ class Coordinator {
 }
 
 const TOOL_LIST = [
+    { name: 'send_to_agent', description: 'Append a message to another pane and return its task ID immediately. Its reply is delivered to this pane. Reuse requestKey for retries.',
+        inputSchema: { type: 'object', properties: { agent: { type: 'string' }, message: { type: 'string' }, requestKey: { type: 'string' } }, required: ['agent','message'], additionalProperties: false } },
+    { name: 'task_status', description: 'Inspect a previously submitted peer task and retrieve its complete result without submitting a prompt.',
+        inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'], additionalProperties: false } },
     { name: 'list_agents', description: 'List open peer agents, their aliases, and whether they are busy. ' + ALIAS_GUIDE,
         inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true, openWorldHint: false } },
-    { name: 'ask_agent', description: 'Send a focused request to an open peer and wait for its public reply. Use this for user-requested peer work once its prerequisites are ready. ' + ALIAS_GUIDE + ' ' + FILE_HANDOFF + ' This can spend the peer’s quota. Omit credentials and private reasoning. Report whether the peer replied or was unavailable.',
+    { name: 'ask_agent', description: 'For a short consultation only. For long tasks use send_to_agent. Send a focused request to an open peer and wait for its public reply. Use this for user-requested peer work once its prerequisites are ready. ' + ALIAS_GUIDE + ' ' + FILE_HANDOFF + ' This can spend the peer’s quota. Omit credentials and private reasoning. Report whether the peer replied or was unavailable.',
         inputSchema: { type: 'object', properties: { agent: { type: 'string', enum: AGENT_NAMES }, message: { type: 'string' } }, required: ['agent', 'message'], additionalProperties: false } }
 ];
 
-function callBroker(endpoint, packet) {
+function callBroker(endpoint, packet, signal) {
     const { port, token } = JSON.parse(fs.readFileSync(endpoint, 'utf8'));
     const body = JSON.stringify(packet);
     return new Promise((resolve, reject) => {
         // A peer may be working for most of the native turn timeout before any response arrives.
         const request = http.request({
-            hostname: '127.0.0.1', port, path: '/call', method: 'POST', timeout: TURN_TIMEOUT + OPEN_TIMEOUT,
+            hostname: '127.0.0.1', port, path: '/call', method: 'POST', timeout: 0, signal,
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }
         }, response => {
             if (response.statusCode !== 200) {
@@ -1119,27 +1702,39 @@ function callBroker(endpoint, packet) {
 }
 
 function runMcp(endpoint, room, source) {
+    const pending = new Map();
     const output = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
     readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', async line => {
         let msg;
         try { msg = parseLine(line); } catch { return; }
+        if (msg?.method === 'notifications/cancelled') {
+            const call = pending.get(msg.params?.requestId);
+            if (call) {
+                if (call.name === 'ask_agent') void callBroker(endpoint, { room, source, cancelCall: call.id }).catch(() => {});
+                call.controller.abort();
+            }
+            return;
+        }
         if (msg?.id == null) return;
         try {
             let result;
             if (msg.method === 'initialize') {
                 const known = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
-                result = { protocolVersion: known.includes(msg.params?.protocolVersion) ? msg.params.protocolVersion : known.at(-1), capabilities: { tools: {} }, serverInfo: { name: 'local-collaboration', version: '1.0.0' } };
+                result = { protocolVersion: known.includes(msg.params?.protocolVersion) ? msg.params.protocolVersion : known.at(-1), capabilities: { tools: {} }, serverInfo: { name: 'local-collaboration', version: '1.1.0' } };
             } else if (msg.method === 'ping') result = {};
             else if (msg.method === 'tools/list') result = { tools: TOOL_LIST };
             else if (msg.method === 'tools/call') {
-                result = await callBroker(endpoint, { room, source, name: msg.params?.name, args: msg.params?.arguments });
+                const call = { id: randomBytes(16).toString('hex'), name: msg.params?.name, controller: new AbortController() };
+                pending.set(msg.id, call);
+                try { result = await callBroker(endpoint, { room, source, callId: call.id, name: call.name, args: msg.params?.arguments }, call.controller.signal); }
+                finally { pending.delete(msg.id); }
             } else {
                 output({ id: msg.id, error: { code: -32601, message: 'Unsupported MCP method' } });
                 return;
             }
             output({ id: msg.id, result });
         } catch (error) { output({ id: msg.id, result: { isError: true, content: [{ type: 'text', text: safeError(error) }] } }); }
-    });
+    }).on('close', () => { for (const call of pending.values()) call.controller.abort(); });
 }
 
 async function readBody(request) {
@@ -1154,9 +1749,28 @@ async function readBody(request) {
 }
 
 function runHost(endpoint) {
-    const emit = msg => process.stdout.write(JSON.stringify(msg) + '\n');
+    const buffered = new Map();
+    const write = msg => process.stdout.write(JSON.stringify(msg) + '\n');
+    const flush = id => {
+        const slot = buffered.get(id);
+        if (!slot) return;
+        clearTimeout(slot.timer);
+        buffered.delete(id);
+        write(slot.message);
+    };
+    const emit = msg => {
+        if (msg.type !== 'reply') {
+            if (msg.type === 'finish' || msg.type === 'error') flush(msg.run);
+            write(msg);
+            return;
+        }
+        const slot = buffered.get(msg.run);
+        if (slot) slot.message = msg;
+        else buffered.set(msg.run, { message: msg, timer: setTimeout(() => flush(msg.run), 100) });
+    };
     const token = randomBytes(32).toString('hex');
-    const host = new Coordinator(emit, endpoint);
+    const root = path.dirname(endpoint);
+    const host = new Coordinator(emit, endpoint, undefined, new TaskStore(path.join(root, 'tasks')), path.join(root, 'logs'));
     const server = http.createServer(async (request, response) => {
         const authorization = Buffer.from(request.headers.authorization || '');
         const expected = Buffer.from('Bearer ' + token);
@@ -1167,7 +1781,9 @@ function runHost(endpoint) {
         response.setHeader('Content-Type', 'application/json; charset=utf-8');
         try {
             const packet = await readBody(request);
-            const text = await host.tool(packet.room, packet.source, packet.name, packet.args);
+            let text;
+            if (packet.cancelCall) { host.cancelCall(packet.room, packet.source, packet.cancelCall); text = 'ok'; }
+            else text = await host.tool(packet.room, packet.source, packet.name, packet.args, packet.callId);
             response.end(JSON.stringify({ content: [{ type: 'text', text }] }));
         } catch (error) { response.end(JSON.stringify({ isError: true, content: [{ type: 'text', text: safeError(error) }] })); }
     });
@@ -1177,7 +1793,11 @@ function runHost(endpoint) {
         readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
             let packet;
             try { packet = parseLine(line); } catch { return; }
-            if (packet.type === 'send') host.fromUser(packet);
+            if (packet.type === 'ping') emit({ type: 'pong', id: packet.id });
+            else if (packet.type === 'recover') host.recover(packet.workspace).catch(error => emit({ type: 'recoveryError', text: safeError(error) }));
+            else if (packet.type === 'resolveUnknown') host.resolveUnknown(packet).catch(error => emit({ type: 'recoveryError', text: safeError(error) }));
+            else if (packet.type === 'ack') host.ack(packet);
+            else if (packet.type === 'send') host.fromUser(packet);
             else if (packet.type === 'connect') host.probe(packet);
             else if (packet.type === 'detectAgents') detectInstallations(emit, packet.id);
             else if (packet.type === 'agentSettings') host.agentSettings(packet);
@@ -1186,6 +1806,7 @@ function runHost(endpoint) {
             else if (packet.type === 'sync') {
                 try { host.sync(packet.workspace); } catch {}
             }
+            else if (packet.type === 'stopWorkspace') host.stopWorkspace(packet.workspace);
             else if (packet.type === 'stop') host.stop(packet);
             else if (packet.type === 'closeWorkspace') host.closeRoom(packet.workspace);
         }).on('close', () => {
@@ -1197,7 +1818,26 @@ function runHost(endpoint) {
     });
 }
 
-if (require.main === module) {
+if (!isMainThread && workerData?.agent) {
+    try {
+        if (workerData.filePolicy === 'choose') throw new Error('请先在 Hermes 面板的「⋯ → 文件权限」选择 WSL 原生授权策略。');
+        if (workerData.filePolicy === 'read-only' && process.platform === 'win32' && inTemporaryDirectory(workerData.directory))
+            throw new Error('Windows 沙箱允许使用系统临时目录。请选择临时目录之外的只读工作区。');
+        const { env, ...spec } = recipe(workerData.agent, workerData, workerData.mcp);
+        if (spec.protocol === 'acp' && !spec.nativeDshPolicy && ['read-only','workspace-write'].includes(workerData.filePolicy)) {
+            const sandbox = !spec.wsl && process.platform === 'win32' && codexPath(env);
+            if (!sandbox) throw new Error('Windows 文件沙箱需要支持 sandbox -P 的本机 Codex CLI。也可在「⋯ → 文件权限」手动选择 ACP 逐次询问。');
+            const profile = workerData.filePolicy === 'read-only' ? ':read-only' : ':workspace';
+            // The ACP process itself speaks to its model and the loopback collaboration broker.
+            // Keep native networking while restricting its filesystem, without editing the user's config.
+            const name = 'relaypane-' + randomBytes(12).toString('hex');
+            const override = 'permissions.' + name + '={extends="' + profile + '",network={enabled=true}}';
+            spec.args = ['sandbox', '--include-managed-config', '-c', override, '-P', name, '-C', spec.cwd, '--', spec.command, ...spec.args];
+            spec.command = sandbox;
+        }
+        parentPort.postMessage({ spec });
+    } catch (error) { parentPort.postMessage({ error: safeError(error), code: error.code }); }
+} else if (require.main === module) {
     if (process.argv[2] === 'mcp') runMcp(process.argv[3], process.argv[4], process.argv[5]);
     else if (process.argv[2] === 'detect') process.stdout.write(JSON.stringify(scanInstallations()) + '\n');
     else runHost(process.argv[2]);

@@ -16,7 +16,7 @@ function wire(protocol, agent, main) {
     const output = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
     const sendReply = msg => {
         const session = msg.params.sessionId;
-        output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'PRIVATE' } } } });
+        output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'PRIVATE', annotations: { audience: ['assistant'] } } } } });
         output({ method: 'session/update', params: { sessionId: 'other-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OTHER' } } } });
         if (msg.params.prompt.at(-1).text === 'split') {
             output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Progress only' } } } });
@@ -41,7 +41,7 @@ function wire(protocol, agent, main) {
         if (msg.method === 'session/new') respond({ sessionId: 'opened' });
         if (msg.method === 'session/resume') respond({});
         if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
-            assert.equal(msg.params.sandbox, undefined);
+            assert.equal(msg.params.sandbox, 'read-only');
             assert.equal(msg.params.approvalPolicy, 'never');
             assert.match(msg.params.developerInstructions, /send the absolute path/);
             assert.match(msg.params.developerInstructions, agent === main ? /you are Codex, the main agent/i : new RegExp(`Codex, an assisting agent.*${main} is the main agent`));
@@ -69,7 +69,7 @@ function wire(protocol, agent, main) {
             } else sendReply(msg);
         }
         if (msg.id === 'permission' && !msg.method) {
-            assert.equal(msg.result.outcome.optionId, 'once');
+            assert.equal(msg.result.outcome.optionId, 'no');
             sendReply(permission);
         }
         if (msg.method === 'session/cancel' && pending) output({ id: pending.id, result: { stopReason: 'cancelled' } });
@@ -120,7 +120,7 @@ if (process.argv[2] === 'wire') {
                 assert.equal(JSON.stringify(events).includes('OTHER'), false);
                 assert.equal(await session.prompt('split'), protocol === 'acp' ? 'OK\n\nFinal detail' : 'OK');
                 assert.equal(events.filter(event => event.type === 'presentation').at(-1).value.progress, 'Progress only');
-                assert.equal(events.some(event => event.type === 'approval'), false);
+                assert.equal(events.some(event => event.type === 'approval'), protocol !== 'codex');
                 const id = session.sessionId;
                 const pending = session.prompt('cancel');
                 session.stop();
@@ -198,7 +198,7 @@ if (process.argv[2] === 'wire') {
                 const lines = readline.createInterface({ input: mcp.stdout });
                 const next = once(lines, 'line');
                 mcp.stdin.write('\ufeff' + JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n');
-                assert.equal(JSON.parse((await next)[0]).result.tools.length, 2);
+                assert.deepEqual(JSON.parse((await next)[0]).result.tools.map(tool => tool.name).sort(), ['ask_agent', 'list_agents', 'send_to_agent', 'task_status']);
                 const call = once(lines, 'line');
                 mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_agents', arguments: {} } }) + '\n');
                 assert.equal(JSON.parse((await call)[0]).result.isError, true);
@@ -493,8 +493,8 @@ if (process.argv[2] === 'wire') {
         assert.deepEqual(events.filter(item => item.type === 'link').map(item => item.phase), ['sending', 'cancelled']);
     });
 
-    test('ACP permissions are answered without prompting and cannot approve stopped or unrelated sessions', async () => {
-        const workspace = { ...room, main: 'Antigravity', agents: ['Antigravity', 'Dsh'] };
+    test('ACP trusted pane may grant once only to its matching active session', async () => {
+        const workspace = { ...room, main: 'Antigravity', filePolicy: 'full', agents: ['Antigravity', 'Dsh'] };
         const main = new AgentSession('Antigravity', workspace, () => { assert.fail('unnecessary interactive approval'); },
             { name: 'local_collaboration' }, () => ({ protocol: 'acp' }));
         main.sessionId = 'local-session';
@@ -590,7 +590,7 @@ if (process.argv[2] === 'wire') {
     });
 
     test('additional Codex permissions are scoped to the matching active turn', async () => {
-        const session = new AgentSession('Codex', room, () => { assert.fail('unnecessary interactive approval'); }, null, () => ({ protocol: 'codex' }));
+        const session = new AgentSession('Codex', { ...room, filePolicy: 'full' }, (type) => type === 'approval', null, () => ({ protocol: 'codex' }));
         session.sessionId = 'original';
         session.turn = {};
         const permissions = { network: { enabled: true } };
@@ -643,7 +643,7 @@ if (process.argv[2] === 'wire') {
         assert.deepEqual(applied, [['Codex', { model: 'new' }], ['Dsh', { model: 'dsh-model' }]]);
     });
 
-    test('Codex combines the selected model, effort and permissions with plan mode, and asks only when opted in', async () => {
+    test('Codex preserves model and plan preferences while enforcing the pane file policy', async () => {
         const approvals = [];
         const session = new AgentSession('Codex', room, (type, payload) => { approvals.push(payload.text); return false; },
             null, () => ({ protocol: 'codex' }));
@@ -654,15 +654,15 @@ if (process.argv[2] === 'wire') {
             modes: [{ mode: 'plan', name: 'Plan' }], access: [{ id: ':read-only', allowed: true }]
         };
         const options = await session.prepareSettings({ model: 'selected', effort: 'high', mode: 'plan', access: ':read-only', approval: 'on-request' });
-        assert.deepEqual(options, { model: 'selected', effort: 'high', permissions: ':read-only', approvalPolicy: 'on-request',
+        assert.deepEqual(options, { model: 'selected', effort: 'high', sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never',
             collaborationMode: { mode: 'plan', settings: { model: 'selected', reasoning_effort: 'high', developer_instructions: null } } });
-        assert.deepEqual(await session.prepareSettings({}), { approvalPolicy: 'never' });
+        assert.deepEqual(await session.prepareSettings({}), { sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never' });
         session.turn = { id: 'turn', options };
         const request = { threadId: 'native-thread', turnId: 'turn', command: 'test' };
         assert.deepEqual(await session.serverRequest('item/commandExecution/requestApproval', request), { decision: 'decline' });
-        assert.deepEqual(approvals, ['test']);
+        assert.deepEqual(approvals, []);
         session.turn.options = {};
-        assert.deepEqual(await session.serverRequest('item/commandExecution/requestApproval', request), { decision: 'accept' });
-        assert.equal(approvals.length, 1);
+        assert.deepEqual(await session.serverRequest('item/commandExecution/requestApproval', request), { decision: 'decline' });
+        assert.equal(approvals.length, 0);
     });
 }

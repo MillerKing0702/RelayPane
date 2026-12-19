@@ -77,6 +77,7 @@ namespace CollaborationChatPreview
 
         public static FrameworkElement AgentIcon(AgentKind agent, double size = 31)
         {
+            agent = AgentCatalog.Provider(agent);
             var icon = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size >= 30 ? 9 : 7), VerticalAlignment = VerticalAlignment.Center };
             icon.SetResourceReference(Border.BackgroundProperty, "InputBrush");
             var fallback = Text(agent == AgentKind.None ? "·" : AgentCatalog.Get(agent).Badge, "TextBrush", size < 27 ? 11 : 13, true);

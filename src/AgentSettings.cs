@@ -14,10 +14,51 @@ namespace CollaborationChatPreview
         private readonly Queue<IDictionary<string, object>> approvalRequests = new Queue<IDictionary<string, object>>();
         private bool approvalOpen;
 
+        private void AddFilePolicyMenu(ContextMenu menu, ChatPane pane)
+        {
+            AgentKind provider = AgentCatalog.Provider(pane.Agent);
+            bool codex = provider == AgentKind.Codex;
+            string current = pane.FilePolicy ?? (provider == AgentKind.Hermes ? "choose" : "read-only");
+            var choices = new Dictionary<string, string>();
+            if (!codex) { choices.Add("ask", "逐次询问 ACP 授权"); choices.Add("deny", "拒绝 ACP 授权请求"); }
+            if (provider != AgentKind.Hermes) {
+                choices.Add("read-only", codex || provider == AgentKind.Dsh ? "只读" : "Windows 沙箱 · 只读");
+                choices.Add("workspace-write", codex || provider == AgentKind.Dsh ? "工作目录可写" : "Windows 沙箱 · 工作目录可写");
+            }
+            choices.Add("full", codex ? "完全访问" : "信任原生 Agent");
+            string label;
+            var policy = new MenuItem { Header = "文件权限", InputGestureText = choices.TryGetValue(current, out label) ? label : "请选择",
+                IsEnabled = connectionRun == null && !liveTurns.ContainsKey(pane.Agent) && !pendingFollowups.Contains(pane.Agent) &&
+                    !pendingAgentSettings.ContainsKey(pane.Agent) };
+            foreach (var entry in choices)
+            {
+                string key = entry.Key;
+                var item = new MenuItem { Header = entry.Value, IsCheckable = true, IsChecked = current == key };
+                if (!codex) item.ToolTip = key == "ask" || key == "deny" || key == "full"
+                    ? "此规则处理原生软件向 RelayPane 申请的操作。软件自行执行的操作由其自身权限控制。"
+                    : provider == AgentKind.Dsh ? "使用 DSH 原生文件策略；不支持该策略的入口使用 Windows 沙箱。" : "通过本机 Codex CLI 启动 Windows 沙箱。沙箱不可用时会停止连接。";
+                item.Click += (sender,args) => {
+                    if (current == key || liveTurns.ContainsKey(pane.Agent) || pendingFollowups.Contains(pane.Agent)) return;
+                    if (key == "full" && !SurfaceDialog.Confirm(this, "放宽文件权限？",
+                        PaneView.AgentName(pane.Agent) + " 可按当前系统账户的权限操作文件。", PaneDirectory(pane), "允许此面板", "返回")) return;
+                    if (!codex && (key == "ask" || key == "deny") && (current == "read-only" || current == "workspace-write" || current == "choose") &&
+                        !SurfaceDialog.Confirm(this, "使用原生 ACP 审批？", "此模式由原生软件管理文件访问。RelayPane 只能处理它主动发来的授权请求。", PaneDirectory(pane), "使用此模式", "返回")) return;
+                    string previous = pane.FilePolicy;
+                    pane.FilePolicy = key;
+                    if (!Persist()) { pane.FilePolicy = previous; return; }
+                    connectionResults.Remove(pane.Agent);
+                    SyncVisibleAgents();
+                    SetStatus(PaneView.AgentName(pane.Agent) + " · " + choices[key]);
+                };
+                policy.Items.Add(item);
+            }
+            menu.Items.Add(policy);
+        }
+
         private void ShowAgentSettings(PaneView pane)
         {
             AgentKind agent = pane.Data.Agent;
-            if (agent == AgentKind.None || agent == AgentKind.Hermes) return;
+            if (agent == AgentKind.None || AgentCatalog.Provider(agent) == AgentKind.Hermes) return;
             if (pendingAgentSettings.ContainsKey(agent)) return;
             var menu = CreateMenu(pane.SettingsButton);
             menu.Width = 286;
@@ -63,7 +104,7 @@ namespace CollaborationChatPreview
             if (!pendingAgentSettings.TryGetValue(pane.Data.Agent, out request) || request != Read(packet, "run")) return;
             pendingAgentSettings.Remove(pane.Data.Agent);
             UpdateConnectButton();
-            var fields = Objects(packet, "fields").ToList();
+            var fields = VisibleSettings(packet);
             bool ok = ReadFlag(packet, "ok");
             string error = ok ? null : Read(packet, "text");
             if (ok) pane.SetSettingsAvailability(fields.Count > 0);
@@ -94,6 +135,11 @@ namespace CollaborationChatPreview
                 : Enumerable.Empty<IDictionary<string, object>>();
         }
 
+        private static List<IDictionary<string, object>> VisibleSettings(IDictionary<string, object> packet)
+        {
+            return Objects(packet, "fields").Where(field => Read(field, "id") != "access" && Read(field, "id") != "approval").ToList();
+        }
+
         private static string CurrentChoice(IDictionary<string, object> field)
         {
             string current = Read(field, "current");
@@ -112,6 +158,7 @@ namespace CollaborationChatPreview
         {
             menu.Tag = SurfaceMenus.Heading(pane.Name + " 设置", error ?? "当前会话");
             menu.Items.Clear();
+            AddFilePolicyMenu(menu, pane.Data);
             foreach (var field in fields)
             {
                 var row = new MenuItem { Header = Read(field, "label"), InputGestureText = CurrentChoice(field) ?? "选择",

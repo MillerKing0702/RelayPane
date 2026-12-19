@@ -1,9 +1,10 @@
 [CmdletBinding()]
 param(
-    [string]$OutputPath = (Join-Path $PSScriptRoot 'bin/RelayPane.exe')
+    [string]$OutputPath
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$OutputPath) { $OutputPath = Join-Path $PSScriptRoot 'bin/RelayPane.exe' }
 $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $wpf = Join-Path $framework 'WPF'
@@ -24,16 +25,22 @@ $arguments = @(
     ("/reference:" + (Join-Path $framework 'System.Drawing.dll')),
     ("/win32manifest:" + (Join-Path $PSScriptRoot 'src/Preview.manifest')),
     ("/win32icon:" + (Join-Path $PSScriptRoot 'assets/RelayPane.ico')),
+    ("/resource:" + (Join-Path $PSScriptRoot 'assets/HandOpen.cur') + ',HandOpen.cur'),
+    ("/resource:" + (Join-Path $PSScriptRoot 'assets/HandClosed.cur') + ',HandClosed.cur'),
     ("/resource:" + (Join-Path $PSScriptRoot 'assets/RelayPane.ico') + ',RelayPane.ico'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Preview.xaml') + ',Preview.xaml'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Pane.xaml') + ',Pane.xaml'),
+    ("/resource:" + (Join-Path $PSScriptRoot 'src/BridgeState.cjs') + ',BridgeState.cjs'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/AgentBridge.cjs') + ',AgentBridge.cjs'),
     ("/resource:" + (Join-Path $PSScriptRoot 'docs/MarkdownNotices.txt') + ',Markdown.Notices.txt'),
     (Join-Path $PSScriptRoot 'src/Preview.cs'),
-    (Join-Path $PSScriptRoot 'src/PaneView.cs'),
+    (Join-Path $PSScriptRoot 'src/PaneView.cs')
+    (Join-Path $PSScriptRoot 'src/NativePresentation.cs'),
     (Join-Path $PSScriptRoot 'src/WorkspaceLayout.cs'),
     (Join-Path $PSScriptRoot 'src/LiveBridge.cs'),
-    (Join-Path $PSScriptRoot 'src/Connections.cs'),
+    (Join-Path $PSScriptRoot 'src/CanvasNavigation.cs')
+    (Join-Path $PSScriptRoot 'src/Connections.cs')
+    (Join-Path $PSScriptRoot 'src/ConnectionRouter.cs'),
     (Join-Path $PSScriptRoot 'src/ChatLive.cs'),
     (Join-Path $PSScriptRoot 'src/AgentSettings.cs'),
     (Join-Path $PSScriptRoot 'src/AgentCatalog.cs'),

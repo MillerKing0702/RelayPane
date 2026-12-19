@@ -4,7 +4,7 @@ param([string]$OutputPath)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-if (!$OutputPath) { $OutputPath = Join-Path $root 'bin/RelayPane-1.0-Windows.zip' }
+if (!$OutputPath) { $OutputPath = Join-Path $root 'bin/RelayPane-1.1-Windows.zip' }
 $destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
 if (Test-Path -LiteralPath $destination) { throw 'Choose a ZIP output path that does not already exist.' }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
@@ -12,14 +12,14 @@ if (Test-Path -LiteralPath $destination) { throw 'Choose a ZIP output path that 
 $built = Join-Path $root 'bin/RelayPane.exe'
 & (Join-Path $root 'Build.ps1') -OutputPath $built | Out-Null
 $binary = Get-Item -LiteralPath $built
-if ($binary.VersionInfo.ProductName -ne 'RelayPane' -or $binary.VersionInfo.ProductVersion -ne '1.0') {
-    throw 'Expected the RelayPane 1.0 executable.'
+if ($binary.VersionInfo.ProductName -ne 'RelayPane' -or $binary.VersionInfo.ProductVersion -ne '1.1') {
+    throw 'Expected the RelayPane 1.1 executable.'
 }
 
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $stage = [IO.Path]::GetFullPath((Join-Path $tempRoot ('relaypane-package-' + [Guid]::NewGuid().ToString('N'))))
 if ([IO.Path]::GetDirectoryName($stage) -ne $tempRoot) { throw 'Invalid package staging path.' }
-$wrapper = Join-Path $stage 'RelayPane-1.0'
+$wrapper = Join-Path $stage 'RelayPane-1.1'
 $zip = Join-Path $stage 'package.zip'
 [IO.Directory]::CreateDirectory($wrapper) | Out-Null
 try {
@@ -29,7 +29,7 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($wrapper, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
-        $expected = @('RelayPane-1.0/RelayPane.exe','RelayPane-1.0/LICENSE','RelayPane-1.0/MarkdownNotices.txt') | Sort-Object
+        $expected = @('RelayPane-1.1/RelayPane.exe','RelayPane-1.1/LICENSE','RelayPane-1.1/MarkdownNotices.txt') | Sort-Object
         $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') } | Sort-Object)
         if (Compare-Object $expected $entries) { throw 'Unexpected package contents.' }
     } finally { $archive.Dispose() }

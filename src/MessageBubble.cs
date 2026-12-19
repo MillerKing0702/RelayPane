@@ -12,6 +12,8 @@ namespace CollaborationChatPreview
     {
         private readonly ChatMessage message;
         private readonly bool mainPane;
+        private readonly AgentKind provider;
+        private readonly bool streaming;
         private readonly TextBlock speaker;
         private readonly Border bubble;
         private TextBoxBase presentation;
@@ -20,21 +22,25 @@ namespace CollaborationChatPreview
         private bool narrow;
         private bool configured;
 
-        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead)
+        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead, AgentKind agent, bool streaming = false)
         {
             this.message = message;
+            this.streaming = streaming;
+            provider = AgentCatalog.Provider(agent);
             this.mainPane = mainPane;
-            HorizontalAlignment = message.FromUser ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            bool terminal=PaneView.TerminalStyle(provider);
+            HorizontalAlignment = message.FromUser && !terminal ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             speaker = new TextBlock
             {
-                Text = (message.Speaker ?? (message.FromUser ? "你" : "演示回复")) +
+                Text = (terminal && message.FromUser ? "› " : "") + (message.Speaker ?? (message.FromUser ? "你" : "演示回复")) +
                     (message.IsFinalReply ? " · 最终回复" : "") + " · " + message.CreatedAt.ToLocalTime().ToString("HH:mm"),
                 FontSize = message.IsFinalReply ? 11 : 10,
                 FontWeight = message.IsFinalReply ? FontWeights.SemiBold : FontWeights.Normal,
-                TextAlignment = message.FromUser ? TextAlignment.Right : TextAlignment.Left,
+                TextAlignment = message.FromUser && !terminal ? TextAlignment.Right : TextAlignment.Left,
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
-            bubble = new Border { CornerRadius = new CornerRadius(9), ClipToBounds = true };
+            if (terminal) speaker.FontFamily=new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
+            bubble = new Border { CornerRadius = new CornerRadius(terminal?3:9), ClipToBounds = true };
             if (message.IsFinalReply && !message.Acknowledged)
             {
                 var header = new DockPanel();
@@ -72,6 +78,7 @@ namespace CollaborationChatPreview
             bool highlighted = message.IsFinalReply && !message.Acknowledged;
             speaker.SetResourceReference(TextBlock.ForegroundProperty, highlighted ? "CompleteBrush" : "MutedBrush");
             bubble.SetResourceReference(Border.BackgroundProperty, highlighted ? "FinalReplyBrush" : message.FromUser ? "BubbleBrush" : "InputBrush");
+            if (!highlighted && !message.FromUser) bubble.Background=Brushes.Transparent;
             bubble.BorderThickness = new Thickness(highlighted ? 1 : 0);
             if (highlighted) bubble.SetResourceReference(Border.BorderBrushProperty, "FinalReplyBorderBrush");
             else bubble.ClearValue(Border.BorderBrushProperty);
@@ -85,6 +92,7 @@ namespace CollaborationChatPreview
             bool reformat = !configured || compact != compactMode || narrow != useNarrowTables;
             compact = compactMode;
             narrow = useNarrowTables;
+            if (!reformat && Math.Abs(MaxWidth-width)<.01)return;
             configured = true;
             MaxWidth = width;
             Margin = new Thickness(0, 0, 0, compact ? 6 : 14);
@@ -99,7 +107,7 @@ namespace CollaborationChatPreview
             string source = message.Text ?? "";
             if (!force && shownText == source) return;
             shownText = source;
-            FlowDocument document = new MarkdownFlow(compact, narrow).Render(source);
+            FlowDocument document = streaming ? null : new MarkdownFlow(compact, narrow).Render(source);
             if (document == null)
             {
                 var plain = presentation as TextBox;
@@ -120,6 +128,7 @@ namespace CollaborationChatPreview
                     rich = new RichTextBox { IsDocumentEnabled = true };
                     ApplyReaderStyle(rich);
                 }
+                if(PaneView.TerminalStyle(provider)) document.FontFamily=new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
                 rich.Document = document;
                 FitDocument();
             }
@@ -134,6 +143,7 @@ namespace CollaborationChatPreview
 
         private void ApplyReaderStyle(TextBoxBase box)
         {
+            if (PaneView.TerminalStyle(provider)) box.FontFamily=new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
             box.IsReadOnly = true;
             box.IsReadOnlyCaretVisible = false;
             box.BorderThickness = new Thickness(0);

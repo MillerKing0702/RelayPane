@@ -10,181 +10,127 @@ namespace CollaborationChatPreview
 {
     internal sealed class Connections : FrameworkElement, IDisposable
     {
-        private readonly Stopwatch watch = Stopwatch.StartNew();
+        private sealed class Signal { public string Phase; public long Since; }
+        private sealed class Flow { public PathGeometry Path; public bool Back; public Color Color; public long Since; public double Lane; }
+        private readonly Dictionary<Tuple<AgentKind,AgentKind>,Signal> links = new Dictionary<Tuple<AgentKind,AgentKind>,Signal>();
+        private readonly Dictionary<Tuple<AgentKind,AgentKind>,PathGeometry> paths = new Dictionary<Tuple<AgentKind,AgentKind>,PathGeometry>();
+        private Dictionary<AgentKind,Rect> cards=new Dictionary<AgentKind,Rect>();
+        private readonly List<Flow> flows=new List<Flow>();
+        private ConnectionRouter router;
+        private AgentKind main;
+        private DrawingGroup tracks;
+        private readonly Stopwatch clock=Stopwatch.StartNew();
         private readonly DispatcherTimer timer;
-        private readonly Dictionary<AgentKind, Connection> links = new Dictionary<AgentKind, Connection>();
-        private Rect main = Rect.Empty;
-        private IDictionary<AgentKind, Rect> endpoints = new Dictionary<AgentKind, Rect>();
-        private bool dark;
-
-        private sealed class Connection
-        {
-            public string Phase;
-            public long Started;
-        }
-
-        public Action<AgentKind> Completed;
+        private bool suspended;
+        private static readonly Color Idle=Color.FromRgb(76,99,110), Main=Color.FromRgb(106,222,204),
+            Peer=Color.FromRgb(186,160,244), Error=Color.FromRgb(248,155,128);
+        private static readonly Pen Arrow=PenOf(Colors.WhiteSmoke,3.0);
 
         public Connections()
         {
-            IsHitTestVisible = false;
-            timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(32) };
-            timer.Tick += Animate;
+            IsHitTestVisible=false;
+            timer=new DispatcherTimer(DispatcherPriority.Background){ Interval=TimeSpan.FromMilliseconds(40) };
+            timer.Tick+=(s,e)=>{
+                Expire();
+                if (flows.Count!=0 || tracks==null) InvalidateVisual();
+                RefreshTimer();
+            };
         }
 
-        public void Reposition(Rect origin, IDictionary<AgentKind, Rect> cards)
+        private static bool Active(string p){return p=="connecting" || p=="running" || p=="sending" || p=="returning";}
+        private bool Visible(Tuple<AgentKind,AgentKind> k) {return cards.ContainsKey(k.Item1==AgentKind.None?main:k.Item1) && cards.ContainsKey(k.Item2);}
+        private void RefreshTimer()
         {
-            main = origin;
-            endpoints = cards;
-            InvalidateVisual();
+            bool needed=!suspended && links.Any(e=>Visible(e.Key) && (!Active(e.Value.Phase) || e.Value.Phase=="returning" || SystemParameters.ClientAreaAnimation));
+            if(needed && !timer.IsEnabled)timer.Start(); else if(!needed && timer.IsEnabled)timer.Stop();
         }
-
-        public void Theme(bool darkMode)
+        private void Expire()
         {
-            dark = darkMode;
-            InvalidateVisual();
-        }
-
-        public void Reset()
-        {
-            links.Clear();
-            timer.Stop();
-            InvalidateVisual();
-        }
-
-        public void Set(AgentKind peer, string phase)
-        {
-            links[peer] = new Connection { Phase = phase, Started = watch.ElapsedMilliseconds };
-            if (IsAnimated(phase)) timer.Start();
-            InvalidateVisual();
-        }
-
-        private void Animate(object sender, EventArgs args)
-        {
-            foreach (var pair in links.ToList())
+            long now=clock.ElapsedMilliseconds;
+            if (!links.Values.Any(s => s.Phase=="returning" ? now-s.Since>=1100 : !Active(s.Phase) && now-s.Since>=3200)) return;
+            foreach(var pair in links.ToArray())
             {
-                if (pair.Value.Phase == "returning" && watch.ElapsedMilliseconds - pair.Value.Started >= 820)
+                long age=now-pair.Value.Since;
+                if(pair.Value.Phase=="returning" && age>=1100){pair.Value.Phase="completed";tracks=null;}
+                if(!Active(pair.Value.Phase) && age>=3200){links.Remove(pair.Key); tracks=null;}
+            }
+        }
+        public void SetSuspended(bool value){suspended=value; Expire(); RefreshTimer(); if(!value)InvalidateVisual();}
+        public void Theme(bool darkMode){InvalidateVisual();}
+        public void Reset(){links.Clear();paths.Clear();flows.Clear();cards.Clear();router=null;tracks=null;timer.Stop();InvalidateVisual();}
+        public void Dispose(){timer.Stop();}
+        public void Reposition(Rect center,AgentKind coordinator,IDictionary<AgentKind,Rect> workers)
+        {
+            var next=new Dictionary<AgentKind,Rect>(workers); next[coordinator]=center;
+            if(router!=null && main==coordinator && next.Count==cards.Count && next.All(e=>cards.ContainsKey(e.Key)&&cards[e.Key]==e.Value))return;
+            main=coordinator;cards=next;paths.Clear();router=new ConnectionRouter(cards);tracks=null;RefreshTimer();InvalidateVisual();
+        }
+        public void Set(AgentKind target,string phase,AgentKind source=AgentKind.None)
+        {
+            links[Tuple.Create(source,target)]=new Signal{Phase=phase,Since=clock.ElapsedMilliseconds};
+            tracks=null;RefreshTimer();InvalidateVisual();
+        }
+        private static Tuple<AgentKind,AgentKind> Pair(AgentKind a,AgentKind b)
+        {return a<b?Tuple.Create(a,b):Tuple.Create(b,a);}
+        private static Pen PenOf(Color color,double width)
+        {
+            var p=new Pen(new SolidColorBrush(color),width){StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round,LineJoin=PenLineJoin.Round};
+            p.Freeze();return p;
+        }
+
+        private void BuildTracks()
+        {
+            var groups=new Dictionary<Tuple<AgentKind,AgentKind>,List<Flow>>();
+            var colors=new Dictionary<Tuple<AgentKind,AgentKind>,Color>();
+            flows.Clear();
+            foreach(var worker in cards.Keys.Where(a=>a!=main))groups[Pair(main,worker)]=new List<Flow>();
+            foreach(var e in links.OrderBy(e=>e.Value.Since))
+            {
+                AgentKind a=e.Key.Item1==AgentKind.None?main:e.Key.Item1,b=e.Key.Item2;
+                if(a==b || !Visible(e.Key))continue;
+                var key=Pair(a,b); List<Flow> group;
+                if(!groups.TryGetValue(key,out group))groups[key]=group=new List<Flow>();
+                string p=e.Value.Phase;
+                Color c=p=="failed" || p=="unknown" || p=="cancelled" || p=="interrupted"?Error:a==main || b==main?Main:Peer;
+                colors[key]=c;
+                if(Active(p))
                 {
-                    pair.Value.Phase = "completed";
-                    if (Completed != null) Completed(pair.Key);
+                    bool back=(a!=key.Item1)^(p=="returning");
+                    group.RemoveAll(f=>f.Back==back);
+                    group.Add(new Flow{Back=back, Since=e.Value.Since, Color=c});
                 }
             }
-            if (!links.Values.Any(item => IsAnimated(item.Phase))) timer.Stop();
-            InvalidateVisual();
-        }
-
-        private static bool IsAnimated(string phase)
-        {
-            return phase == "sending" || phase == "running" || phase == "returning";
-        }
-
-        protected override void OnRender(DrawingContext drawing)
-        {
-            base.OnRender(drawing);
-            if (main.IsEmpty) return;
-            foreach (var pair in endpoints)
+            tracks=new DrawingGroup();
+            using(var dc=tracks.Open())foreach(var e in groups.OrderBy(e=>e.Value.Count))
             {
-                Connection state;
-                links.TryGetValue(pair.Key, out state);
-                string phase = state == null ? "idle" : state.Phase;
-                Point start;
-                Point end;
-                PathGeometry path = MakePath(main, pair.Value, out start, out end);
-                Color color = Shade(phase);
-                bool complete = phase == "completed";
-                bool moving = IsAnimated(phase);
-                var brush = new SolidColorBrush(color);
-                if (complete)
-                {
-                    var halo = new SolidColorBrush(Color.FromArgb(dark ? (byte)45 : (byte)34, color.R, color.G, color.B));
-                    drawing.DrawGeometry(null, RoundedPen(halo, 7), path);
-                }
-                drawing.DrawGeometry(null, RoundedPen(brush, complete ? 2.8 : phase == "idle" ? 1 : 1.4), path);
-                if (phase != "idle")
-                {
-                    Brush background = new SolidColorBrush(dark ? Color.FromRgb(17, 17, 17) : Color.FromRgb(241, 244, 248));
-                    Pen port = RoundedPen(brush, complete ? 1.5 : 1.05);
-                    double radius = complete ? 3.5 : 2.3;
-                    drawing.DrawEllipse(background, port, start, radius, radius);
-                    drawing.DrawEllipse(complete ? brush : background, port, end, radius, radius);
-                }
-                if (!moving || !SystemParameters.ClientAreaAnimation) continue;
-                DrawTransfer(drawing, path, phase, watch.ElapsedMilliseconds - state.Started, color);
+                PathGeometry route;
+                if(!paths.TryGetValue(e.Key,out route))paths[e.Key]=route=router.Route(e.Key.Item1,e.Key.Item2);
+                if(route==null)continue;
+                bool active=e.Value.Count!=0;
+                Color color;
+                if(!colors.TryGetValue(e.Key,out color))color=Idle;
+                if(active) {color=e.Value.Last().Color;dc.DrawGeometry(null,PenOf(Color.FromArgb(56,color.R,color.G,color.B),10),route);}
+                dc.DrawGeometry(null,PenOf(color,active?4:2.3),route);
+                Point p,q,dir;route.GetPointAtFractionLength(0,out p,out dir); route.GetPointAtFractionLength(1,out q,out dir);
+                var brush=new SolidColorBrush(color); double radius=active?4.5:3;
+                dc.DrawEllipse(brush,null,p,radius,radius);dc.DrawEllipse(brush,null,q,radius,radius);
+                foreach(var f in e.Value){f.Path=route;f.Lane=e.Value.Count>1?(f.Back?3.2:-3.2):0;flows.Add(f);}
+            }
+            tracks.Freeze();
+        }
+        protected override void OnRender(DrawingContext dc)
+        {
+            base.OnRender(dc); if(router==null)return;
+            if(tracks==null)BuildTracks();
+            dc.DrawDrawing(tracks);
+            foreach(var f in flows)
+            {
+                double t=SystemParameters.ClientAreaAnimation && !suspended ? ((clock.ElapsedMilliseconds-f.Since)%1100)/1100.0 : .62;
+                Point tip,d;f.Path.GetPointAtFractionLength(f.Back? .92-.84*t : .08+.84*t,out tip,out d);
+                var v=new Vector(d.X,d.Y);if(v.LengthSquared<.0001)continue;v.Normalize();
+                var n=new Vector(-v.Y,v.X);tip+=n*f.Lane;if(f.Back)v=-v;
+                dc.DrawLine(Arrow,tip-v*8+n*4.3,tip);dc.DrawLine(Arrow,tip,tip-v*8-n*4.3);
             }
         }
-
-        private static Pen RoundedPen(Brush brush, double width)
-        {
-            return new Pen(brush, width) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round };
-        }
-
-        private void DrawTransfer(DrawingContext drawing, PathGeometry path, string phase, double age, Color baseColor)
-        {
-            double elapsed = phase == "returning" ? age : age % (phase == "sending" ? 1340 : 2050);
-            double duration = phase == "returning" ? 800 : 740;
-            if (elapsed >= duration) return;
-            double time = elapsed / duration;
-            double eased = time * time * (3 - 2 * time);
-            double head = phase == "returning" ? 1.12 - 1.25 * eased : -0.12 + 1.25 * eased;
-            double tail = phase == "returning" ? head + 0.30 : head - 0.30;
-            double first = Math.Max(0, Math.Min(head, tail));
-            double last = Math.Min(1, Math.Max(head, tail));
-            if (last <= first) return;
-
-            Point point;
-            Point tangent;
-            path.GetPointAtFractionLength(first, out point, out tangent);
-            var start = point;
-            var points = new List<Point>();
-            for (int step = 1; step <= 5; step++)
-            {
-                path.GetPointAtFractionLength(first + (last - first) * step / 5, out point, out tangent);
-                points.Add(point);
-            }
-            var segment = new PathGeometry(new[] { new PathFigure(start, new[] { new PolyLineSegment(points, true) }, false) });
-            Color light = dark ? Color.FromRgb(224, 204, 176) : Color.FromRgb(56, 101, 211);
-            Brush trail = new SolidColorBrush(Color.FromArgb(34, baseColor.R, baseColor.G, baseColor.B));
-            drawing.DrawGeometry(null, RoundedPen(trail, 4), segment);
-            drawing.DrawGeometry(null, RoundedPen(new SolidColorBrush(light), 2.05), segment);
-        }
-
-        private Color Shade(string phase)
-        {
-            if (phase == "completed") return dark ? Color.FromRgb(108, 196, 161) : Color.FromRgb(42, 146, 110);
-            if (phase == "failed" || phase == "cancelled") return dark ? Color.FromRgb(198, 144, 107) : Color.FromRgb(162, 97, 48);
-            if (IsAnimated(phase)) return dark ? Color.FromRgb(167, 147, 120) : Color.FromRgb(85, 124, 207);
-            return dark ? Color.FromRgb(81, 77, 71) : Color.FromRgb(184, 198, 219);
-        }
-
-        private static PathGeometry MakePath(Rect a, Rect b, out Point start, out Point end)
-        {
-            bool horizontal = b.Right <= a.Left || b.Left >= a.Right;
-            Point control1;
-            Point control2;
-            if (horizontal)
-            {
-                bool left = b.Right <= a.Left;
-                double y = b.Top + b.Height * 0.5;
-                double centerTransfer = Math.Max(a.Top + 13, Math.Min(a.Bottom - 13, y));
-                start = new Point(left ? a.Left - 3 : a.Right + 3, centerTransfer);
-                end = new Point(left ? b.Right + 3 : b.Left - 3, y);
-                double middle = (start.X + end.X) / 2;
-                control1 = new Point(middle, start.Y);
-                control2 = new Point(middle, end.Y);
-            }
-            else
-            {
-                bool above = b.Bottom <= a.Top;
-                double x = b.Left + b.Width * 0.5;
-                start = new Point(Math.Max(a.Left + 13, Math.Min(a.Right - 13, x)), above ? a.Top - 3 : a.Bottom + 3);
-                end = new Point(x, above ? b.Bottom + 3 : b.Top - 3);
-                double middle = (start.Y + end.Y) / 2;
-                control1 = new Point(start.X, middle);
-                control2 = new Point(end.X, middle);
-            }
-            return new PathGeometry(new[] { new PathFigure(start, new[] { new BezierSegment(control1, control2, end, true) }, false) });
-        }
-
-        public void Dispose() { timer.Stop(); }
     }
 }

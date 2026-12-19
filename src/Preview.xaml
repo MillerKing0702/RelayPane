@@ -219,10 +219,33 @@
         </DockPanel>
     </Border>
 
-    <Canvas x:Name="Stage" Grid.Row="1" Background="Transparent" ClipToBounds="True" AutomationProperties.Name="聊天工作区">
+    <Grid x:Name="StageViewport" Grid.Row="1" ClipToBounds="True" Background="#101318">
+        <Border x:Name="PanSurface" Cursor="Hand" AutomationProperties.Name="画布背景" ToolTip="拖动平移 · 滚轮缩放 · Shift + 滚轮滚动聊天">
+            <Border.Background>
+                <DrawingBrush x:Name="CanvasGrid" TileMode="Tile" ViewportUnits="Absolute" Viewport="0,0,24,24" ViewboxUnits="Absolute" Viewbox="0,0,24,24">
+                    <DrawingBrush.Drawing><DrawingGroup>
+                        <GeometryDrawing Brush="#101318" Geometry="M0,0 H24 V24 H0 Z"/>
+                        <GeometryDrawing Brush="#303841"><GeometryDrawing.Geometry><EllipseGeometry Center="12,12" RadiusX="0.9" RadiusY="0.9"/></GeometryDrawing.Geometry></GeometryDrawing>
+                    </DrawingGroup></DrawingBrush.Drawing>
+                </DrawingBrush>
+            </Border.Background>
+        </Border>
+        <Canvas ClipToBounds="True">
+        <Canvas x:Name="Stage" AutomationProperties.Name="聊天工作区">
         <Border x:Name="DropHint" Visibility="Collapsed" IsHitTestVisible="False" Panel.ZIndex="2" CornerRadius="13"
                 BorderBrush="{DynamicResource AccentBrush}" BorderThickness="2" Background="{DynamicResource HintBrush}" />
-    </Canvas>
+        </Canvas>
+        </Canvas>
+        <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="12" CornerRadius="9" Padding="4,2"
+                Background="{DynamicResource MenuBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1">
+            <StackPanel Orientation="Horizontal">
+                <Button x:Name="ZoomOut" Content="−" Style="{StaticResource QuietButton}" ToolTip="缩小" MinWidth="29"/>
+                <Button x:Name="ZoomLevel" Content="100%" Style="{StaticResource QuietButton}" ToolTip="原始尺寸，居中主框" MinWidth="52"/>
+                <Button x:Name="ZoomIn" Content="＋" Style="{StaticResource QuietButton}" ToolTip="放大" MinWidth="29"/>
+                <Button x:Name="FitCanvas" Content="全景" Style="{StaticResource QuietButton}" ToolTip="居中显示所有面板"/>
+            </StackPanel>
+        </Border>
+    </Grid>
 
     <DockPanel Grid.Row="2" LastChildFill="True" Margin="13,0">
         <TextBlock x:Name="PaneCount" DockPanel.Dock="Right" Foreground="{DynamicResource MutedBrush}" FontSize="11" VerticalAlignment="Center" />

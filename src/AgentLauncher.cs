@@ -88,7 +88,11 @@ namespace CollaborationChatPreview
                     SetStatus("已取消打开 " + name);
                     return;
                 }
-                using (Process launched = Process.Start(NativeAgentPrograms.CreateStartInfo(entry))) { }
+                ProcessStartInfo start = NativeAgentPrograms.CreateStartInfo(entry);
+                ChatPane selected = activePane != null && AgentCatalog.Provider(activePane.Agent) == agent ? activePane :
+                    visiblePanes.FirstOrDefault(p => AgentCatalog.Provider(p.Agent) == agent);
+                if (selected != null) start.WorkingDirectory = PaneDirectory(selected);
+                using (Process launched = Process.Start(start)) { }
                 SetStatus("已发送打开 " + name + " 的请求");
             }
             catch (Exception error)

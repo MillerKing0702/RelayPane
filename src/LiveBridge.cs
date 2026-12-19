@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Threading;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -15,20 +17,49 @@ namespace CollaborationChatPreview
         private readonly Action<IDictionary<string, object>> receive;
         private readonly string directory;
         private Process process;
-        private StreamWriter input;
+        private BlockingCollection<string> outgoing;
+        private static readonly object logLock = new object();
+        private void Log(string summary)
+        {
+            try
+            {
+                lock (logLock)
+                {
+                    string file = Path.Combine(directory, "desktop.log");
+                    if (File.Exists(file) && new FileInfo(file).Length > 512 * 1024)
+                    {
+                        File.Copy(file, file + ".1", true);
+                        File.WriteAllText(file, "");
+                    }
+                    File.AppendAllText(file, DateTime.UtcNow.ToString("o") + " " + summary + Environment.NewLine);
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        public void Reset()
+        {
+            var child = process;
+            if (child == null) return;
+            try { if (!child.HasExited) child.Kill(); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception error) { Log("kill-failed " + error.NativeErrorCode); }
+        }
         public bool IsRunning { get { return process != null && !process.HasExited; } }
 
         public LiveBridge(Dispatcher dispatcher, Action<IDictionary<string, object>> receive)
         {
             this.dispatcher = dispatcher;
             this.receive = receive;
-            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CollaborationChatPreview", "bridge");
+            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CollaborationChatPreview", "bridge-1.01");
         }
 
         public void Send(object message)
         {
             Start();
-            input.WriteLine(new JavaScriptSerializer().Serialize(message));
+            if (!outgoing.TryAdd(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(message)))
+                throw new IOException("本机桥接正在关闭或待写入队列已满。");
         }
 
         private void Start()
@@ -38,14 +69,16 @@ namespace CollaborationChatPreview
             string node = FindNode();
             if (node == null) throw new InvalidOperationException("找不到本机 Node.js。Agent 连接需要 Node.js 20 或更新版本。");
             Directory.CreateDirectory(directory);
-            string script = Path.Combine(directory, "agent-bridge.cjs");
+            string script = Path.Combine(directory, "agent-bridge-1.1.cjs");
             string endpoint = Path.Combine(directory, "endpoint-" + Guid.NewGuid().ToString("N") + ".json");
-            using (Stream resource = typeof(LiveBridge).Assembly.GetManifestResourceStream("AgentBridge.cjs"))
+            foreach (string name in new[] { "AgentBridge.cjs", "BridgeState.cjs" })
+            using (Stream resource = typeof(LiveBridge).Assembly.GetManifestResourceStream(name))
             using (var content = new MemoryStream())
             {
                 resource.CopyTo(content);
                 byte[] bytes = content.ToArray();
-                if (!File.Exists(script) || !File.ReadAllBytes(script).SequenceEqual(bytes)) File.WriteAllBytes(script, bytes);
+                string dest = name == "AgentBridge.cjs" ? script : Path.Combine(directory, name);
+                if (!File.Exists(dest) || !File.ReadAllBytes(dest).SequenceEqual(bytes)) File.WriteAllBytes(dest, bytes);
             }
             var child = new Process
             {
@@ -59,18 +92,43 @@ namespace CollaborationChatPreview
             };
             child.OutputDataReceived += (sender, args) =>
             {
-                if (args.Data == null) return;
+                if (args.Data == null) { Dispatch(child, new Dictionary<string, object> { { "type", "pipeClosed" } }); return; }
                 IDictionary<string, object> payload;
-                try { payload = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(args.Data); }
-                catch (ArgumentException) { return; }
-                catch (InvalidOperationException) { return; }
+                try { payload = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<Dictionary<string, object>>(args.Data); }
+                catch (Exception error)
+                {
+                    if (!(error is ArgumentException || error is InvalidOperationException)) throw;
+                    Log("host-output invalid-json");
+                    Dispatch(child, new Dictionary<string, object> { { "type", "pipeClosed" } });
+                    return;
+                }
                 Dispatch(child, payload);
             };
-            child.ErrorDataReceived += (sender, args) => { };
-            child.Exited += (sender, args) => Dispatch(child, new Dictionary<string, object> { { "type", "offline" } });
+            child.ErrorDataReceived += (sender, args) => { if (args.Data != null) Log("host-stderr " + System.Text.RegularExpressions.Regex.Match(args.Data, @"EPIPE|ECONNRESET|ENOENT|ENOSPC|SyntaxError|TypeError|RangeError|Unhandled|MODULE_NOT_FOUND").Value); };
+            child.Exited += (sender, args) => {
+                try { Log("host-exit " + child.ExitCode); } catch (InvalidOperationException) { }
+                Dispatch(child, new Dictionary<string, object> { { "type", "offline" } });
+            };
             process = child;
-            if (!child.Start()) throw new InvalidOperationException("无法启动 Agent 连接。");
-            input = new StreamWriter(child.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
+            try { if (!child.Start()) throw new InvalidOperationException("无法启动 Agent 连接。"); }
+            catch { process = null; child.Dispose(); throw; }
+            var writer = new StreamWriter(child.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
+            var queue = new BlockingCollection<string>(256);
+            outgoing = queue;
+            var pump = new Thread(() => {
+                try
+                {
+                    using (writer)
+                        foreach (string line in queue.GetConsumingEnumerable()) writer.WriteLine(line);
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidOperationException)) throw;
+                    Log("host-input " + error.GetType().Name);
+                    Dispatch(child, new Dictionary<string, object> { { "type", "pipeClosed" } });
+                }
+            }) { IsBackground = true };
+            pump.Start();
             child.BeginOutputReadLine();
             child.BeginErrorReadLine();
         }
@@ -107,11 +165,7 @@ namespace CollaborationChatPreview
         {
             Process child = process;
             process = null;
-            if (input != null)
-            {
-                try { input.Dispose(); } catch (IOException) { }
-                input = null;
-            }
+            if (outgoing != null) { outgoing.CompleteAdding(); outgoing = null; }
             if (child != null) child.Dispose();
         }
     }

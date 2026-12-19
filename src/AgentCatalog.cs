@@ -50,7 +50,17 @@ namespace CollaborationChatPreview
             }
         }
 
-        public static Entry Get(AgentKind agent) { return entries[agent]; }
+        public static AgentKind Provider(AgentKind agent)
+        {
+            return agent >= AgentKind.PeerCodex ? (AgentKind)((int)agent - (int)AgentKind.PeerCodex + 1) : agent;
+        }
+
+        public static AgentKind Peer(AgentKind provider)
+        {
+            return (AgentKind)((int)AgentKind.PeerCodex + (int)provider - 1);
+        }
+
+        public static Entry Get(AgentKind agent) { return entries[Provider(agent)]; }
 
         public static AgentKind MentionedAgent(string text, out int end)
         {

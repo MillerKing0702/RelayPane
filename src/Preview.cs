@@ -45,7 +45,7 @@ namespace CollaborationChatPreview
     internal sealed partial class ChatWindow : Window
     {
         private static readonly AgentKind[] Agents = AgentCatalog.All.Select(entry => entry.Kind).ToArray();
-        private const int PaneLimit = 4;
+        private static readonly int PaneLimit = Agents.Length + 1;
 
         private readonly StateStore store;
         private readonly ChatState state;
@@ -74,7 +74,7 @@ namespace CollaborationChatPreview
             EmbeddedLibraries.Initialize();
             this.store = store;
             state = store.Load();
-            Title = "RelayPane";
+            Title = "RelayPane 1.1";
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
             FontSize = 13;
             MinWidth = 440;
@@ -108,13 +108,14 @@ namespace CollaborationChatPreview
             Element<Border>("HistoryBackdrop").MouseLeftButtonDown += (sender, args) => CloseHistory();
             themeButton.Click += (sender, args) => ShowThemeMenu();
             addButton.Click += (sender, args) => ShowAddMenu();
-            stage.SizeChanged += (sender, args) => LayoutPanes();
+            InitializeCanvas();
             PreviewKeyDown += HandleWindowKey;
             SourceInitialized += (sender, args) => SetCaptionTheme();
             SystemEvents.UserPreferenceChanged += FollowSystemTheme;
             Closed += (sender, args) => SystemEvents.UserPreferenceChanged -= FollowSystemTheme;
             Loaded += (sender, args) => { LayoutPanes(); FocusActivePane(); };
 
+            Closing += (sender,args) => { if (workspace != null && workspace.Panes != null && state.Conversations.Contains(workspace)) Persist(); };
             InitializeLive();
             InitializeLaunchers();
             ApplyTheme();
@@ -145,10 +146,10 @@ namespace CollaborationChatPreview
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
             if (pendingAgentSettings.Count != 0) { SetStatus("正在读取或更改 Agent 设置，请稍等。"); return; }
             if (workspace != null && bridge.IsRunning) BridgeNotify(new { type = "closeWorkspace", workspace = workspace.Id });
-            if (movingPane != null) CancelDrag();
+            EndCanvasGesture();
             foreach (PaneView pane in views.Values) stage.Children.Remove(pane.Container);
             views.Clear();
-            workspace = saved ?? new Conversation { Id = Guid.NewGuid().ToString("N"), Title = "新对话", UpdatedAt = DateTime.UtcNow };
+            workspace = saved ?? new Conversation { Id = Guid.NewGuid().ToString("N"), Title = "新对话", SeparateDirectories = true, UpdatedAt = DateTime.UtcNow };
             if (workspace.Panes == null || workspace.Panes.Count == 0)
             {
                 var main = new ChatPane { IsMain = true, Messages = workspace.Messages ?? new List<ChatMessage>() };
@@ -163,8 +164,10 @@ namespace CollaborationChatPreview
                      message.Text.StartsWith("用户已移除 ", StringComparison.Ordinal)));
             }
             activePane = MainPane;
+            RestoreCamera();
             RestoreConnections();
             UpdatePanes();
+            RestorePending();
             CloseHistory();
             string activeId = saved == null ? string.Empty : saved.Id;
             if (state.ActiveConversationId != activeId)
@@ -187,16 +190,15 @@ namespace CollaborationChatPreview
                     stage.Children.Add(pane.Container);
                 }
                 pane.Refresh();
-                if (data.IsMain && !CanChangeMainAgent()) pane.Options.Visibility = Visibility.Collapsed;
             }
             foreach (var entry in views)
                 entry.Value.Container.Visibility = entry.Key.IsClosed ? Visibility.Collapsed : Visibility.Visible;
             bool mainSelected = MainPane.Agent != AgentKind.None;
             addButton.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
             addButton.IsEnabled = mainSelected && visiblePanes.Count < PaneLimit && connectionRun == null;
-            addButton.ToolTip = visiblePanes.Count >= PaneLimit ? "当前页面最多打开 4 个 Agent" : "添加一个 Agent 聊天框";
+            addButton.ToolTip = visiblePanes.Count >= PaneLimit ? "所有支持的子 Agent 均已打开" : "添加一个 Agent 聊天框";
             paneCount.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
-            paneCount.Text = visiblePanes.Count(pane => pane.Agent != AgentKind.None) + " / " + PaneLimit + " 个 Agent";
+            paneCount.Text = visiblePanes.Count(pane => !pane.IsMain) + " / " + Agents.Length + " 个子 Agent";
             foreach (ChatPane pane in visiblePanes)
                 if (pane.Agent != AgentKind.None) UpdateActivity(pane.Agent);
             LayoutPanes();
@@ -225,20 +227,28 @@ namespace CollaborationChatPreview
                     choice.Click += (sender, args) => SelectMainAgent(agent);
                     pane.AgentChoices.Children.Add(choice);
                 }
+            var grip = (Thumb)pane.Container.FindName("PaneResize");
+            Point origin = new Point();
+            Size before = new Size();
+            grip.DragStarted += (s,e) => { autoFit = false; RememberCamera(); origin = grip.TranslatePoint(new Point(), viewport); before = pane.Container.RenderSize; };
+            grip.DragDelta += (s,e) => {
+                Vector delta = (grip.TranslatePoint(new Point(), viewport) - origin) / zoom + new Vector(e.HorizontalChange, e.VerticalChange);
+                data.Width = WorkspaceLayout.Clamp(before.Width + delta.X, WorkspaceLayout.MinWidth, WorkspaceLayout.MaxWidth);
+                data.Height = WorkspaceLayout.Clamp(before.Height + delta.Y, WorkspaceLayout.MinHeight, WorkspaceLayout.MaxHeight);
+                LayoutPanes();
+            };
+            grip.DragCompleted += (s,e) => RememberWorkspace();
             pane.Options.Click += (sender, args) => ShowPaneMenu(pane);
             pane.SettingsButton.Click += (sender, args) => ShowAgentSettings(pane);
-            pane.Composer.GotKeyboardFocus += (sender, args) => activePane = data;
+            pane.Composer.GotKeyboardFocus += (sender, args) => { activePane = data; };
             pane.Grab.MouseLeftButtonDown += (sender, args) => StartDrag(pane, args);
-            pane.Grab.MouseMove += (sender, args) => MoveDrag(args);
-            pane.Grab.MouseLeftButtonUp += (sender, args) => EndDrag(args);
-            pane.Grab.LostMouseCapture += (sender, args) => CancelDrag();
             return pane;
         }
 
         private void ShowMainAgentMenu(Button target)
         {
             var menu = CreateMenu(target);
-            foreach (AgentKind agent in Agents.Where(agent => !workspace.Panes.Any(pane => !pane.IsMain && pane.Agent == agent)))
+            foreach (AgentKind agent in Agents)
                 AddMenuItem(menu, PaneView.AgentName(agent), () => SelectMainAgent(agent), MainPane.Agent == agent);
             menu.IsOpen = true;
         }
@@ -247,7 +257,13 @@ namespace CollaborationChatPreview
         {
             ChatPane main = MainPane;
             if (liveTurns.Count != 0 || pendingAgentSettings.Count != 0 || connectionRun != null || !Agents.Contains(agent) ||
-                main.Agent == agent || workspace.Panes.Any(pane => !string.IsNullOrEmpty(pane.SessionId) || !pane.IsMain && pane.Agent == agent)) return;
+                main.Agent == agent || workspace.Panes.Any(pane => !string.IsNullOrEmpty(pane.SessionId))) return;
+            foreach (ChatPane worker in workspace.Panes.Where(p => !p.IsMain))
+            {
+                AgentKind provider = AgentCatalog.Provider(worker.Agent);
+                worker.Agent = provider == agent ? AgentCatalog.Peer(provider) : provider;
+            }
+            main.FilePolicy = null;
             main.Agent = agent;
             main.Preferences = null;
             main.SettingsCaption = null;
@@ -262,10 +278,10 @@ namespace CollaborationChatPreview
             if (!addButton.IsEnabled) return;
             var menu = CreateMenu(addButton);
             menu.Width = 272;
-            menu.Tag = SurfaceMenus.Heading("添加 Agent", string.Format("已打开 {0} / {1}", visiblePanes.Count, PaneLimit));
+            menu.Tag = SurfaceMenus.Heading("添加 Agent", string.Format("已打开 {0} / {1} 个子 Agent", visiblePanes.Count - 1, Agents.Length));
             foreach (AgentKind agent in Agents)
             {
-                ChatPane existing = workspace.Panes.FirstOrDefault(pane => pane.Agent == agent);
+                ChatPane existing = workspace.Panes.FirstOrDefault(pane => !pane.IsMain && AgentCatalog.Provider(pane.Agent) == agent);
                 bool available = existing == null || existing.IsClosed;
                 string state = existing == null ? "＋ 添加" : existing.IsMain ? "主 Agent" : existing.IsClosed ? "恢复" : "已添加";
                 var item = new MenuItem { Header = SurfaceMenus.AgentRow(agent, state, available), IsEnabled = available, Padding = new Thickness(8, 5, 8, 5) };
@@ -279,7 +295,8 @@ namespace CollaborationChatPreview
         private void AddAgent(AgentKind agent)
         {
             if (MainPane.Agent == AgentKind.None || visiblePanes.Count >= PaneLimit || connectionRun != null || !Agents.Contains(agent)) return;
-            ChatPane pane = workspace.Panes.FirstOrDefault(item => item.Agent == agent);
+            ChatPane pane = workspace.Panes.FirstOrDefault(item => !item.IsMain && AgentCatalog.Provider(item.Agent) == agent);
+            if (agent == MainPane.Agent) agent = AgentCatalog.Peer(agent);
             if (pane == null)
             {
                 pane = new ChatPane { Agent = agent };
@@ -308,6 +325,7 @@ namespace CollaborationChatPreview
         {
             if (!visiblePanes.Contains(pane)) return;
             activePane = pane;
+            RevealPane(pane);
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)(() =>
             {
                 if (activePane == pane) FocusActivePane();
@@ -598,28 +616,17 @@ namespace CollaborationChatPreview
         }
 
 
-        private Rect FrameBounds()
-        {
-            double margin = stage.ActualWidth < 650 ? 9 : 18;
-            double width = Math.Min(1510, Math.Max(0, stage.ActualWidth - 2 * margin));
-            double height = Math.Max(0, stage.ActualHeight - 2 * margin);
-            return new Rect((stage.ActualWidth - width) / 2, margin, width, height);
-        }
-
         private void LayoutPanes()
         {
             if (visiblePanes.Count == 0 || dragging) return;
-            Rect frame = FrameBounds();
-            if (frame.Width <= 0 || frame.Height <= 0) return;
-
-            bool usesBands = visiblePanes.Count > 1 && (frame.Width < WorkspaceLayout.WideThreshold ||
-                visiblePanes.Any(pane => !pane.IsMain && (pane.Placement == PanePlacement.Top || pane.Placement == PanePlacement.Bottom)));
-            MinHeight = usesBands ? Math.Min(505, Math.Max(420, SystemParameters.WorkArea.Height - 32)) : 420;
-            placement = WorkspaceLayout.Arrange(frame, visiblePanes, MainPane);
+            placement = WorkspaceLayout.Arrange(visiblePanes, MainPane);
+            stage.Width = placement.Extent.Width;
+            stage.Height = placement.Extent.Height;
             foreach (var item in placement.Bounds) Place(views[item.Key].Container, item.Value);
-            Place(connections, new Rect(0, 0, stage.ActualWidth, stage.ActualHeight));
-            connections.Reposition(placement.Bounds[MainPane], placement.Bounds.Where(item => !item.Key.IsMain)
+            Place(connections, new Rect(new Point(), placement.Extent));
+            connections.Reposition(placement.Bounds[MainPane], MainPane.Agent, placement.Bounds.Where(item => !item.Key.IsMain)
                 .ToDictionary(item => item.Key.Agent, item => item.Value));
+            UpdateCamera();
         }
 
         private static void Place(FrameworkElement element, Rect bounds)
@@ -639,7 +646,21 @@ namespace CollaborationChatPreview
         private void ShowPaneMenu(PaneView pane)
         {
             var menu = CreateMenu(pane.Options);
-            menu.Tag = SurfaceMenus.Heading(pane.Name);
+            menu.Tag = SurfaceMenus.Heading(pane.Name, PaneDirectory(pane.Data));
+            AddMenuItem(menu, "打开原生软件", () => OpenNativeAgent(AgentCatalog.Provider(pane.Data.Agent)));
+            AddFilePolicyMenu(menu, pane.Data);
+            AddPaneDirectoryMenu(menu, pane.Data);
+            if (pane.Data.Width > 0 || pane.Data.Height > 0)
+                AddMenuItem(menu, "恢复自动尺寸", () => { pane.Data.Width = pane.Data.Height = 0; LayoutPanes(); RememberWorkspace(); });
+            if (pane.Data.UncertainRuns != null && pane.Data.UncertainRuns.Count > 0)
+            {
+                AddMenuItem(menu, "重新核对原生回合", RestorePending);
+                AddMenuItem(menu, "已核对旧回合，放行排队消息…", () => {
+                    if (!SurfaceDialog.Confirm(this, "原生回合已结束？", "请先在原生应用核对该面板的待确认回合。确认后会发送尚未提交的排队消息。", null, "确认并继续", "返回")) return;
+                    try { bridge.Send(new { type = "resolveUnknown", workspace = BridgeSettings(), agent = pane.Data.Agent.ToString(), runs = pane.Data.UncertainRuns.ToArray() }); }
+                    catch (Exception error) { if (!IsBridgeError(error)) throw; SetStatus(error.Message); }
+                });
+            }
             if (pane.Data.IsMain)
             {
                 if (CanChangeMainAgent())
@@ -648,11 +669,8 @@ namespace CollaborationChatPreview
             else
             {
                 var destinations = new Dictionary<PanePlacement, string>();
-                if (FrameBounds().Width >= WorkspaceLayout.WideThreshold)
-                {
-                    destinations.Add(PanePlacement.Left, "放到左侧");
-                    destinations.Add(PanePlacement.Right, "放到右侧");
-                }
+                destinations.Add(PanePlacement.Left, "放到左侧");
+                destinations.Add(PanePlacement.Right, "放到右侧");
                 destinations.Add(PanePlacement.Top, "放到上方");
                 destinations.Add(PanePlacement.Bottom, "放到下方");
                 foreach (var destination in destinations)
@@ -690,16 +708,14 @@ namespace CollaborationChatPreview
         {
             if (pane.Data.IsMain || !placement.Bounds.ContainsKey(pane.Data)) return;
             dragStart = args.GetPosition(stage);
-            if (pane.Grab.CaptureMouse())
-            {
-                movingPane = pane.Data;
-                args.Handled = true;
-            }
+            movingPane = pane.Data;
+            args.Handled = true;
         }
 
         private void MoveDrag(MouseEventArgs args)
         {
-            if (movingPane == null || args.LeftButton != MouseButtonState.Pressed) return;
+            if (movingPane == null) return;
+            if (args.LeftButton != MouseButtonState.Pressed) { CancelDrag(); return; }
             Point pointer = args.GetPosition(stage);
             if (!dragging && Math.Abs(pointer.X - dragStart.X) < SystemParameters.MinimumHorizontalDragDistance &&
                 Math.Abs(pointer.Y - dragStart.Y) < SystemParameters.MinimumVerticalDragDistance) return;
@@ -719,15 +735,15 @@ namespace CollaborationChatPreview
                 return;
             }
 
-            Rect frame = FrameBounds();
-            PanePlacement destination = WorkspaceLayout.EdgeAt(frame, pointer);
+            PanePlacement destination = WorkspaceLayout.EdgeAt(new Rect(new Point(), placement.Extent), pointer);
             if (destination == PanePlacement.Auto)
             {
                 dropHint.Visibility = Visibility.Collapsed;
                 return;
             }
-            WorkspaceLayout preview = WorkspaceLayout.Arrange(frame, visiblePanes, MainPane, movingPane, destination);
-            Place(dropHint, preview.Bounds[movingPane]);
+            WorkspaceLayout preview = WorkspaceLayout.Arrange(visiblePanes, MainPane, movingPane, destination);
+            Rect hint = preview.Bounds[movingPane]; hint.Offset(placement.Center - preview.Center);
+            Place(dropHint, hint);
             dropHint.Visibility = Visibility.Visible;
         }
 
@@ -744,7 +760,7 @@ namespace CollaborationChatPreview
             ChatPane pane = movingPane;
             Point pointer = args.GetPosition(stage);
             ChatPane target = dragging ? DropTarget(pointer) : null;
-            PanePlacement destination = dragging ? WorkspaceLayout.EdgeAt(FrameBounds(), pointer) : PanePlacement.Auto;
+            PanePlacement destination = dragging ? WorkspaceLayout.EdgeAt(new Rect(new Point(), placement.Extent), pointer) : PanePlacement.Auto;
             CancelDrag();
             if (target != null) SwapPanes(pane, target);
             else if (destination != PanePlacement.Auto) MovePane(pane, destination);
@@ -758,9 +774,7 @@ namespace CollaborationChatPreview
             movingPane = null;
             dragging = false;
             pane.Container.Opacity = 1;
-            if (pane.Grab.IsMouseCaptured) pane.Grab.ReleaseMouseCapture();
             dropHint.Visibility = Visibility.Collapsed;
-            LayoutPanes();
         }
     }
 }

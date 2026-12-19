@@ -1,15 +1,18 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Markup;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace CollaborationChatPreview
 {
-    internal sealed class PaneView
+    internal sealed partial class PaneView
     {
         public readonly ChatPane Data;
         public readonly Border Container;
@@ -32,6 +35,9 @@ namespace CollaborationChatPreview
         private readonly Border inputArea;
         private bool compact;
         private readonly TextBlock activity;
+        private readonly Border activityBadge;
+        private readonly Ellipse activityLight;
+        private bool pulsing;
         private bool busy;
         private AgentKind shownIcon;
         private ChatMessage streaming;
@@ -60,6 +66,8 @@ namespace CollaborationChatPreview
             headerRow = (RowDefinition)Container.FindName("HeaderRow");
             inputArea = Element<Border>("InputArea");
             activity = Element<TextBlock>("Activity");
+            activityBadge = Element<Border>("ActivityBadge");
+            activityLight = Element<Ellipse>("ActivityLight");
             messages.PreviewMouseWheel += (sender, args) =>
             {
                 if (scroll.ScrollableHeight <= 0 || args.Delta == 0) return;
@@ -101,15 +109,15 @@ namespace CollaborationChatPreview
             stopButton.Click += (sender, args) => onStop(this);
             Container.SizeChanged += (sender, args) => ResizePane(args.NewSize.Height);
 
-            foreach (ChatMessage message in Data.Messages)
-                if (ShowsMessage(message)) messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead));
+            StyleProvider();
+            LoadHistory();
             Refresh();
             ScrollToEnd();
         }
 
         public static string AgentName(AgentKind agent)
         {
-            return agent == AgentKind.None ? "主对话" : AgentCatalog.Get(agent).Name;
+            return agent == AgentKind.None ? "主对话" : AgentCatalog.Get(agent).Name + (agent != AgentCatalog.Provider(agent) ? "（辅助）" : "");
         }
 
         public string Name
@@ -135,11 +143,11 @@ namespace CollaborationChatPreview
                 settingsAvailable = true;
             }
             Element<TextBlock>("Heading").Text = Name;
+            StyleProvider();
             Element<Border>("MainTag").Visibility = Data.IsMain && selected ? Visibility.Visible : Visibility.Collapsed;
             Element<StackPanel>("ChooseAgent").Visibility = selected ? Visibility.Collapsed : Visibility.Visible;
-            Options.Visibility = selected && (!Data.IsMain || (string.IsNullOrEmpty(Data.SessionId) &&
-                !Data.Messages.Exists(message => message.FromUser))) ? Visibility.Visible : Visibility.Collapsed;
-            SettingsButton.Visibility = selected && Data.Agent != AgentKind.Hermes && settingsAvailable ? Visibility.Visible : Visibility.Collapsed;
+            Options.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            SettingsButton.Visibility = selected && AgentCatalog.Provider(Data.Agent) != AgentKind.Hermes && settingsAvailable ? Visibility.Visible : Visibility.Collapsed;
             RefreshSettingsCaption();
             Element<TextBlock>("EmptyConversation").Visibility = selected && messages.Children.Count == 0 && streaming == null ? Visibility.Visible : Visibility.Collapsed;
             inputArea.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
@@ -157,7 +165,7 @@ namespace CollaborationChatPreview
         {
             bool follow = message.FromUser || AtEnd();
             Data.Messages.Add(message);
-            if (ShowsMessage(message)) messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead));
+            if (ShowsMessage(message)) AddPresentation(message);
             Refresh();
             ResizeMessages();
             if (follow) ScrollToEnd();
@@ -194,7 +202,7 @@ namespace CollaborationChatPreview
         public void SetSettingsAvailability(bool value)
         {
             settingsAvailable = value;
-            SettingsButton.Visibility = value && Data.Agent != AgentKind.None && Data.Agent != AgentKind.Hermes
+            SettingsButton.Visibility = value && Data.Agent != AgentKind.None && AgentCatalog.Provider(Data.Agent) != AgentKind.Hermes
                 ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -202,18 +210,32 @@ namespace CollaborationChatPreview
         {
             double width = Container.ActualWidth;
             SettingsButton.MaxWidth = width > 0 ? Math.Max(52, width - 35) : 260;
+            string caption = currentSettingsCaption;
+            if (!string.IsNullOrEmpty(caption))
+                caption = string.Join(" · ", caption.Split(new[] { " · " }, StringSplitOptions.RemoveEmptyEntries)
+                    .Where(part => part != "完全访问" && part != "工作区" && part != "只读").Concat(Data.IsMain ? new[] { "对话协调" } : new string[0]));
             settingsCaption.Text = width > 0 && width < 185 ? "设置" :
-                string.IsNullOrEmpty(currentSettingsCaption) ? "模型与模式" : currentSettingsCaption;
+                string.IsNullOrEmpty(caption) ? "模型与模式" : caption;
             SettingsButton.ToolTip = busy ? "本轮结束后可以调整设置" :
-                string.IsNullOrEmpty(currentSettingsCaption) ? "选择模型、思考强度和模式" : currentSettingsCaption;
+                string.IsNullOrEmpty(caption) ? "选择模型、思考强度和模式" : caption;
         }
 
         public void SetActivity(string text, string brush, string detail = null)
         {
             activity.Text = text ?? "";
-            activity.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+            activityBadge.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+            activityBadge.SetResourceReference(Border.BorderBrushProperty, brush);
+            activityLight.SetResourceReference(Shape.FillProperty, brush);
+            bool pulse = !string.IsNullOrEmpty(text) && brush == "TransferBrush" && SystemParameters.ClientAreaAnimation;
+            if (pulse != pulsing)
+            {
+                pulsing = pulse;
+                var animation = pulse ? new DoubleAnimation(.4, 1, TimeSpan.FromMilliseconds(700))
+                    { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever } : null;
+                activityLight.BeginAnimation(UIElement.OpacityProperty, animation);
+            }
             activity.SetResourceReference(TextBlock.ForegroundProperty, brush);
-            activity.ToolTip = detail;
+            activityBadge.ToolTip = detail;
         }
 
         public void SetStream(string text)
@@ -223,8 +245,9 @@ namespace CollaborationChatPreview
             {
                 bool follow = AtEnd();
                 streaming = new ChatMessage { Speaker = Name + " · 进展", Text = text, CreatedAt = DateTime.UtcNow };
-                streamingBubble = new MessageBubble(streaming, Data.IsMain, onRead);
+                streamingBubble = new MessageBubble(streaming, Data.IsMain, onRead, Data.Agent, true);
                 messages.Children.Add(streamingBubble);
+                streamingBubble.Configure(Math.Max(80,Container.ActualWidth-(compact?24:40)),compact);
                 Refresh();
                 ResizeMessages();
                 if (follow) ScrollToEnd();
@@ -235,6 +258,7 @@ namespace CollaborationChatPreview
 
         public void FinishStream(string text, bool success, string progress = null)
         {
+            FinishNativeFeed();
             DateTime started = streaming == null ? DateTime.UtcNow : streaming.CreatedAt;
             if (streamingBubble != null)
             {
@@ -302,7 +326,9 @@ namespace CollaborationChatPreview
         private void ResizeMessages()
         {
             double available = Math.Max(80, Container.ActualWidth - (compact ? 24 : 40));
-            foreach (MessageBubble group in messages.Children) group.Configure(available, compact);
+            if (Math.Abs(configuredWidth-available)<.01 && configuredCompact==compact) return;
+            configuredWidth=available;configuredCompact=compact;
+            foreach (MessageBubble group in messages.Children.OfType<MessageBubble>()) group.Configure(available, compact);
         }
     }
 }

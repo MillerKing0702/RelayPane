@@ -7,139 +7,54 @@ namespace CollaborationChatPreview
 {
     internal sealed class WorkspaceLayout
     {
-        public const double WideThreshold = 800;
-
+        public const double MinWidth = 220, MinHeight = 170, MaxWidth = 2400, MaxHeight = 1800;
         public readonly Dictionary<ChatPane, Rect> Bounds = new Dictionary<ChatPane, Rect>();
         public readonly Dictionary<ChatPane, PanePlacement> Placements = new Dictionary<ChatPane, PanePlacement>();
+        public Size Extent;
+        public Point Center { get { return new Point(Extent.Width / 2, Extent.Height / 2); } }
 
-        public static WorkspaceLayout Arrange(Rect frame, IList<ChatPane> panes, ChatPane main,
-            ChatPane relocated = null, PanePlacement destination = PanePlacement.Auto)
+        // Clockwise from north. Opposing slots are exact mirrors in world coordinates.
+        private static readonly Vector[] Slots = { new Vector(0,-1), new Vector(1,-1), new Vector(1,0), new Vector(1,1),
+            new Vector(0,1), new Vector(-1,1), new Vector(-1,0), new Vector(-1,-1) };
+        private static readonly int[][] Orders = { new int[0], new[]{2}, new[]{2,6}, new[]{2,6,0}, new[]{2,6,0,4},
+            new[]{2,6,0,3,5}, new[]{2,6,1,7,3,5}, new[]{2,6,0,1,7,3,5}, new[]{2,6,0,4,1,7,3,5} };
+
+        public static WorkspaceLayout Arrange(IList<ChatPane> panes, ChatPane main, ChatPane relocated=null, PanePlacement destination=PanePlacement.Auto)
         {
-            var layout = new WorkspaceLayout();
-            if (panes.Count == 1)
+            var result = new WorkspaceLayout();
+            var workers = panes.Where(p => p != main).ToList();
+            var sizes = panes.ToDictionary(p=>p,p=>new Size(Clamp(p.Width>0?p.Width:p==main?560:350,MinWidth,MaxWidth),
+                Clamp(p.Height>0?p.Height:p==main?420:286,MinHeight,MaxHeight)));
+            var positions = new Dictionary<ChatPane,Vector> { {main,new Vector()} };
+            var available = Enumerable.Range(0,8).ToList();
+            var order = Orders[workers.Count].Concat(available).Distinct().ToList();
+            foreach (var pane in workers.OrderBy(p=>(p==relocated?destination:p.Placement)==PanePlacement.Auto ? 1 : 0))
             {
-                double width = Math.Min(frame.Width, Math.Min(750, Math.Max(390, frame.Width * 0.82)));
-                double height = Math.Min(frame.Height, Math.Min(620, Math.Max(300, frame.Height * 0.86)));
-                layout.Bounds[main] = Centered(frame, width, height);
-                return layout;
+                var side=pane==relocated?destination:pane.Placement;
+                var wanted=side==PanePlacement.Left?6:side==PanePlacement.Right?2:side==PanePlacement.Top?0:4;
+                int slot=order.Where(available.Contains).OrderBy(i=>side==PanePlacement.Auto?0:Math.Min(Math.Abs(i-wanted),8-Math.Abs(i-wanted))).First();
+                available.Remove(slot);
+                positions[pane]=Slots[slot];
+                result.Placements[pane]=side!=PanePlacement.Auto?side:
+                    slot==0?PanePlacement.Top:slot==4?PanePlacement.Bottom:Slots[slot].X>0?PanePlacement.Right:PanePlacement.Left;
             }
-
-            bool wide = frame.Width >= WideThreshold;
-            var left = new List<ChatPane>();
-            var right = new List<ChatPane>();
-            var top = new List<ChatPane>();
-            var bottom = new List<ChatPane>();
-            var automatic = new List<ChatPane>();
-            var regions = new Dictionary<PanePlacement, List<ChatPane>>
-            {
-                { PanePlacement.Left, left }, { PanePlacement.Right, right },
-                { PanePlacement.Top, top }, { PanePlacement.Bottom, bottom }
-            };
-
-            foreach (ChatPane pane in panes)
-            {
-                if (pane == main) continue;
-                PanePlacement placement = pane == relocated ? destination : pane.Placement;
-                if (!wide && placement == PanePlacement.Left) placement = PanePlacement.Top;
-                if (!wide && placement == PanePlacement.Right) placement = PanePlacement.Bottom;
-                if (placement == PanePlacement.Auto) automatic.Add(pane);
-                else regions[placement].Add(pane);
-            }
-            foreach (ChatPane pane in automatic)
-            {
-                List<ChatPane> first = wide ? right : bottom;
-                List<ChatPane> second = wide ? left : top;
-                (first.Count <= second.Count ? first : second).Add(pane);
-            }
-            double gap = wide ? 30 : 16;
-            double railWidth = left.Count + right.Count > 0 ? Clamp(frame.Width * 0.20, 176, 290) : 0;
-            double side = railWidth > 0 ? railWidth + gap : 0;
-            double laneWidth = Math.Min(920, frame.Width - side * 2);
-            int bandColumns = BandColumns(laneWidth, gap);
-            ReflowBand(top, bottom, bandColumns);
-            ReflowBand(bottom, top, bandColumns);
-            foreach (var region in regions)
-                foreach (ChatPane pane in region.Value) layout.Placements[pane] = region.Key;
-            double bandHeight = top.Count + bottom.Count > 0 ? Math.Min(185, frame.Height * (wide ? 0.23 : 0.28)) : 0;
-            double vertical = bandHeight > 0 ? bandHeight + gap : 0;
-            double centerHeight = Math.Min(730, frame.Height - vertical * 2);
-            var center = Centered(frame, laneWidth, centerHeight);
-            layout.Bounds[main] = center;
-
-            if (left.Count > 0)
-                layout.PlaceRail(left, center.Left - gap - railWidth, railWidth, frame, gap);
-            if (right.Count > 0)
-                layout.PlaceRail(right, center.Right + gap, railWidth, frame, gap);
-            if (top.Count > 0)
-                layout.PlaceBand(top, new Rect(center.Left, center.Top - gap - bandHeight, center.Width, bandHeight), gap);
-            if (bottom.Count > 0)
-                layout.PlaceBand(bottom, new Rect(center.Left, center.Bottom + gap, center.Width, bandHeight), gap);
-            return layout;
+            double w=workers.Count==0?0:workers.Max(p=>sizes[p].Width), h=workers.Count==0?0:workers.Max(p=>sizes[p].Height);
+            double dx=Math.Max(w,(sizes[main].Width+w)/2)+96, dy=Math.Max(h,(sizes[main].Height+h)/2)+76;
+            double halfW=panes.Max(p=>Math.Abs(positions[p].X*dx)+sizes[p].Width/2)+34;
+            double halfH=panes.Max(p=>Math.Abs(positions[p].Y*dy)+sizes[p].Height/2)+34;
+            result.Extent=new Size(2*halfW,2*halfH);
+            foreach(var p in panes) result.Bounds[p]=new Rect(new Point(halfW+positions[p].X*dx-sizes[p].Width/2,
+                halfH+positions[p].Y*dy-sizes[p].Height/2),sizes[p]);
+            return result;
         }
 
         public static PanePlacement EdgeAt(Rect frame, Point pointer)
         {
-            if (!frame.Contains(pointer)) return PanePlacement.Auto;
-            double x = (pointer.X - frame.Left) / frame.Width;
-            double y = (pointer.Y - frame.Top) / frame.Height;
-            if (frame.Width >= WideThreshold)
-            {
-                if (x < 0.22) return PanePlacement.Left;
-                if (x > 0.78) return PanePlacement.Right;
-            }
-            if (y < 0.26) return PanePlacement.Top;
-            if (y > 0.74) return PanePlacement.Bottom;
-            return PanePlacement.Auto;
+            double x=(pointer.X-frame.Left)/frame.Width-.5, y=(pointer.Y-frame.Top)/frame.Height-.5;
+            if(Math.Max(Math.Abs(x),Math.Abs(y))<.15)return PanePlacement.Auto;
+            if(Math.Abs(x)>Math.Abs(y))return x<0?PanePlacement.Left:PanePlacement.Right;
+            return y<0?PanePlacement.Top:PanePlacement.Bottom;
         }
-
-        private void PlaceRail(IList<ChatPane> panes, double left, double width, Rect frame, double gap)
-        {
-            double extent = Math.Min(frame.Height, panes.Count == 1 ? 540 : 730);
-            double height = (extent - gap * (panes.Count - 1)) / panes.Count;
-            double top = frame.Top + (frame.Height - extent) / 2;
-            for (int index = 0; index < panes.Count; index++)
-                Bounds[panes[index]] = new Rect(left, top + (height + gap) * index, width, height);
-        }
-
-        private void PlaceBand(IList<ChatPane> panes, Rect band, double gap)
-        {
-            int columns = Math.Min(panes.Count, BandColumns(band.Width, gap));
-            int rows = (panes.Count + columns - 1) / columns;
-            double width = (band.Width - gap * (columns - 1)) / columns;
-            double height = (band.Height - gap * (rows - 1)) / rows;
-            for (int index = 0; index < panes.Count; index++)
-            {
-                int row = index / columns;
-                int inRow = Math.Min(columns, panes.Count - row * columns);
-                double rowWidth = inRow * width + (inRow - 1) * gap;
-                Bounds[panes[index]] = new Rect(band.Left + (band.Width - rowWidth) / 2 + (width + gap) * (index % columns),
-                    band.Top + row * (height + gap), width, height);
-            }
-        }
-
-        private static int BandColumns(double width, double gap)
-        {
-            return Math.Max(1, (int)((width + gap) / (164 + gap)));
-        }
-
-        private static void ReflowBand(List<ChatPane> from, List<ChatPane> to, int columns)
-        {
-            while (from.Count > columns && to.Count < columns)
-            {
-                int trailing = from.Count - 1;
-                to.Add(from[trailing]);
-                from.RemoveAt(trailing);
-            }
-        }
-
-        private static Rect Centered(Rect area, double width, double height)
-        {
-            return new Rect(area.Left + (area.Width - width) / 2, area.Top + (area.Height - height) / 2, width, height);
-        }
-
-        private static double Clamp(double value, double min, double max)
-        {
-            return Math.Max(min, Math.Min(value, max));
-        }
+        public static double Clamp(double value,double min,double max){return Math.Max(min,Math.Min(value,max));}
     }
 }
